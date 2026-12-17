@@ -139,7 +139,7 @@ System Libraries, or general-purpose tools or generally available free
 programs which are used unmodified in performing those activities but
 which are not part of the work.  For example, Corresponding Source
 includes interface definition files associated with source files for
-the work, and the source code of shared libraries and dynamically
+ the work, and the source code for shared libraries and dynamically
 linked subprograms that the work is specifically designed to require,
 such as by intimate data communication or control flow between those
 subprograms and other parts of the work.
@@ -244,7 +244,7 @@ parts of the aggregate.
 
   6. Conveying Non-Source Forms.
 
-  You may convey the work in object code form under the terms of
+   You may convey a covered work in object code form under the terms of
 sections 4 and 5, provided that you also convey the
 machine-readable Corresponding Source under the terms of this License,
 in one of these ways:
@@ -263,9 +263,8 @@ in one of these ways:
     product that is covered by this License, on a durable physical
     medium customarily used for software interchange, for a price no
     more than your reasonable cost of physically performing this
-    conveying of source, or (2) access to copy the
-    Corresponding Source from a designated network location at no
-    charge.
+     conveying of source, or (2) access to copy the
+     Corresponding Source from a network server at no charge.
 
     c) Convey individual copies of the object code with a copy of the
     written offer to provide the Corresponding Source.  This
@@ -274,11 +273,11 @@ in one of these ways:
     with subsection 6b.
 
     d) Convey the object code by offering access from a designated
-    place (gratis or for a fee), and offer equivalent access to the
+     place (gratis or for a charge), and offer equivalent access to the
     Corresponding Source in the same way through the same place at no
     further charge.  You need not require recipients to copy the
     Corresponding Source along with the object code.  If the place to
-    copy the object code is a network server (free or fee), the
+     copy the object code is a network server, the
     Corresponding Source may be on a different server (operated by you
     or a third party) that supports equivalent copying facilities,
     provided you maintain clear directions next to the object code
@@ -301,17 +300,14 @@ tangible personal property which is normally used for personal, family,
 or household purposes, or (2) anything designed or sold for incorporation
 into a dwelling.  In determining whether a product is a consumer
 product, doubtful cases shall be resolved in favor of coverage.  For
-a particular product received by a particular user, "normally used"
-as described above means regularly or customarily used for your
-particular, ordinary, typical purposes, but not for incidental,
-occasional, or extraordinary purposes.  In addition, information from
-the recipient is generally relevant evidence of the recipient's
-particular, ordinary, typical purposes, and the recipient's
-particular, ordinary, typical purposes are generally the same as your
-particular, ordinary, typical purposes.  In determining whether a
-particular product is a consumer product, you should not rely on the
-product's price, the product's intended market, or the product's
-intended use.
+ a particular product received by a particular user, "normally used"
+ refers to a typical or common use of that class of product,
+ regardless of the status of the particular user or of the way in
+ which the particular user actually uses, or expects or is expected to
+ use, the product.  A product is a consumer product regardless of
+ whether the product has substantial commercial, industrial or
+ non-consumer uses, unless such uses represent the only significant
+ mode of use of the product.
 
   "Installation Information" for a User Product means any methods,
 procedures, authorization keys, or other information required to install
@@ -344,8 +340,8 @@ network.
   Corresponding Source conveyed, and Installation Information provided,
 in accord with this section must be in a format that is publicly
 documented (and with an implementation available to the public in
-source code form), and must require no special password or key for
-unpacking, reading, or copying.
+ source code form), and must require no special password or key for
+ unpacking, reading or copying.
 
   7. Additional Terms.
 
@@ -590,8 +586,8 @@ to choose that version for the Program.
 
   Later license versions may give you additional or different
 permissions.  However, no additional obligations are imposed on any
-author or copyright holder for choosing to follow the terms and
-conditions of a later version.
+ author or copyright holder as a result of your choosing to follow
+ a later version.
 
   15. Disclaimer of Warranty.
 
