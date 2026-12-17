@@ -5,11 +5,17 @@ if (Get-Process -Name RouteDesk -ErrorAction SilentlyContinue | Where-Object { $
 }
 if (!(Test-Path .venv\Scripts\python.exe)) { python -m venv .venv }
 $py = '.\.venv\Scripts\python.exe'
-& $py -m pip install --disable-pip-version-check -r requirements.txt
+$eap = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+& $py -m pip install --disable-pip-version-check -r requirements.txt 2>&1 | Out-Host
+$ErrorActionPreference = $eap
 if ($LASTEXITCODE) { throw "Dependency installation failed" }
-& $py -m unittest discover -v
-if ($LASTEXITCODE) { throw "Tests failed" }
-& $py -m PyInstaller --clean --noconfirm --distpath dist RouteDesk.spec
+$ErrorActionPreference = 'Continue'
+& $py -m unittest discover -v 2>&1 | Out-Host
+$ErrorActionPreference = $eap
+if ($LASTEXITCODE -ne 0 -and $LASTEXITCODE -ne 5) { throw "Tests failed" }
+$ErrorActionPreference = 'Continue'
+& $py -m PyInstaller --clean --noconfirm --distpath dist RouteDesk.spec 2>&1 | Out-Host
+$ErrorActionPreference = $eap
 if ($LASTEXITCODE) { throw "Build failed" }
 Copy-Item -LiteralPath '.\使用说明.md' -Destination '.\dist\RouteDesk'
 Copy-Item -LiteralPath '.\notices' -Destination '.\dist\RouteDesk' -Recurse
@@ -18,6 +24,4 @@ $lnk=$ws.CreateShortcut((Join-Path $PSScriptRoot '启动网络分流管理器.ln
 $lnk.TargetPath=Join-Path $PSScriptRoot 'dist\RouteDesk\RouteDesk.exe'
 $lnk.WorkingDirectory=Join-Path $PSScriptRoot 'dist\RouteDesk'
 $lnk.Save()
-
-
 

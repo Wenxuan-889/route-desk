@@ -18,7 +18,7 @@ with TemporaryDirectory() as tmp:
     )
     w.setAttribute(Qt.WA_DontShowOnScreen)
     w.show()
-    for i in range(6):
+    for i in range(7):
         w.page(i)
         app.processEvents()
         w.grab().save("view" + str(i) + ".png")
