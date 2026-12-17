@@ -1,0 +1,1725 @@
+import sys, os, json, threading, copy, socket, time, subprocess
+from pathlib import Path
+import windows as win
+import router as rt
+import connection_info as info
+import routes
+from controls import Choice, TextField, PortField, FIELDS
+from PySide6.QtGui import QKeySequence, QShortcut
+
+if __name__ == "__main__" and "--guard" in sys.argv:
+    win.guard(int(sys.argv[-1]))
+    sys.exit()
+
+from PySide6.QtCore import Qt, QTimer, Signal, QLockFile, QSize
+from PySide6.QtGui import QIcon, QColor, QPixmap, QPainter, QPen, QFont
+from PySide6.QtWidgets import (
+    QApplication,
+    QWidget,
+    QMainWindow,
+    QLabel,
+    QVBoxLayout,
+    QHBoxLayout,
+    QPushButton,
+    QComboBox,
+    QTableWidget,
+    QTableWidgetItem,
+    QHeaderView,
+    QFrame,
+    QStackedWidget,
+    QAbstractItemView,
+    QMessageBox,
+    QDialog,
+    QCheckBox,
+    QSystemTrayIcon,
+    QMenu,
+    QFileDialog,
+)
+
+STYLE = (
+    """
+QWidget{font:14px 'Microsoft YaHei UI';color:#20364a}
+QMainWindow,QWidget#canvas{background:#f2f6fa}
+QFrame#rail{background:#14293a;border:0}
+QLabel#brand{font-size:19px;font-weight:700;color:white}
+QLabel#dim{color:#a3bbc9;font-size:12px}
+QLabel#h1{font-size:25px;font-weight:700}
+QLabel#h2{font-size:16px;font-weight:700}
+QLabel#note{font-size:13px;color:#62758a}
+QLabel#big{font:600 24px 'Segoe UI';color:#15334a}
+QLabel#green{color:#00796a;font-weight:600}
+QLabel#warn{color:#aa5819;font-weight:600}
+QFrame#card{background:white;border:1px solid #dfe7ef;border-radius:13px}
+QPushButton{background:white;border:1px solid #d4dfe8;border-radius:7px;padding:9px 14px;min-height:20px;font-weight:500}
+QPushButton:hover{background:#eaf3f7;border-color:#8aacbe}
+QPushButton:disabled{color:#9eabb7;background:#edf1f6}
+QPushButton#main{background:#007c70;color:white;border:1px solid #007c70;font-weight:600}
+QPushButton#main:hover{background:#00675e}
+QPushButton#metric{min-height:88px;max-height:88px;background:white;border:1px solid #dfe7ef;border-radius:12px;padding:0}
+QPushButton#metric:hover,QPushButton#metric:focus{background:#e8f6f5;border:1px solid #40a295}
+QPushButton#lastFail{background:#fff2f1;border:1px solid #f0cac7;color:#982c3c;text-align:left;font-size:13px;padding:5px 12px}
+QPushButton#lastFail:hover{background:#ffe6e3}
+QPushButton#nav{text-align:left;color:#bfd0dc;border:none;background:transparent;font-size:15px;padding:12px 16px}
+QPushButton#nav:hover{background:#213d50;color:white}
+QPushButton#nav:checked{background:#17615f;color:white;font-weight:600}
+QTableWidget{background:white;border:0;outline:none;selection-background-color:#def3ef;selection-color:#103d39}
+QTableWidget::item{border-bottom:1px solid #eef2f5;padding:2px 6px}
+QHeaderView::section{background:#f4f7fa;color:#52677a;border:none;padding:8px;font-size:13px;font-weight:600}
+QDialog,QMessageBox{background:#f6f9fb}
+QMenu{background:white;padding:5px}
+QMenu::item{padding:8px 20px}
+QMenu::item:selected{background:#dcf1ec}
+QToolTip{background:#10293b;color:white;border:none;padding:6px}
+"""
+    + FIELDS
+)
+
+
+def logo():
+    p = QPixmap(128, 128)
+    p.fill(Qt.transparent)
+    a = QPainter(p)
+    a.setRenderHint(QPainter.Antialiasing)
+    a.setBrush(QColor("#008e81"))
+    a.setPen(Qt.NoPen)
+    a.drawRoundedRect(0, 0, 128, 128, 30, 30)
+    a.setPen(QPen(QColor("white"), 10, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+    for x, y, u, v in [
+        (30, 96, 30, 78),
+        (30, 78, 80, 28),
+        (80, 28, 98, 28),
+        (30, 78, 98, 78),
+    ]:
+        a.drawLine(x, y, u, v)
+    a.setBrush(QColor("#a6f8d2"))
+    a.setPen(Qt.NoPen)
+    for x, y in [(98, 28), (98, 78)]:
+        a.drawEllipse(x - 11, y - 11, 22, 22)
+    a.end()
+    return p
+
+
+def box(horizontal=False, margin=0, gap=10):
+    l = QHBoxLayout() if horizontal else QVBoxLayout()
+    l.setContentsMargins(margin, margin, margin, margin)
+    l.setSpacing(gap)
+    return l
+
+
+def label(t="", style="", wrap=False):
+    w = QLabel(t)
+    w.setObjectName(style)
+    w.setWordWrap(wrap)
+    w.setTextFormat(Qt.PlainText)
+    return w
+
+
+def btn(t, f, style=""):
+    w = QPushButton(t)
+    w.setAutoDefault(style == "main")
+    w.setObjectName(style)
+    w.setCursor(Qt.PointingHandCursor)
+    w.clicked.connect(lambda checked=False: f())
+    return w
+
+
+def combo(items, current=None):
+    w = Choice()
+    w.addItems(items)
+    if current:
+        w.setCurrentText(current)
+    return w
+
+
+def line(hint):
+    return TextField(hint, search=hint.startswith("搜索"))
+
+
+def row(*items):
+    l = box(True)
+    for w in items:
+        if w is None:
+            l.addStretch()
+        else:
+            l.addWidget(w)
+    return l
+
+
+def card(parent, stretch=0):
+    frame = QFrame()
+    frame.setObjectName("card")
+    l = box(margin=18, gap=12)
+    frame.setLayout(l)
+    parent.addWidget(frame, stretch)
+    return l
+
+
+def table(cols):
+    t = QTableWidget(0, len(cols))
+    t.setHorizontalHeaderLabels([k for k, v in cols])
+    t.verticalHeader().hide()
+    t.verticalHeader().setDefaultSectionSize(40)
+    t.setShowGrid(False)
+    t.setSelectionBehavior(QAbstractItemView.SelectRows)
+    t.setSelectionMode(QAbstractItemView.SingleSelection)
+    t.setEditTriggers(QAbstractItemView.NoEditTriggers)
+    t.setHorizontalScrollMode(QAbstractItemView.ScrollPerPixel)
+    for i, (k, v) in enumerate(cols):
+        if not v:
+            t.horizontalHeader().setSectionResizeMode(i, QHeaderView.Stretch)
+        else:
+            t.setColumnWidth(i, v)
+    return t
+
+
+def fill(t, rows):
+    t.setUpdatesEnabled(False)
+    t.setRowCount(len(rows))
+    for i, vals in enumerate(rows):
+        for j, v in enumerate(vals):
+            it = QTableWidgetItem(str(v))
+            it.setToolTip(str(v))
+            if v in [
+                "上游",
+                "直连",
+                "拒绝",
+                "停用",
+                "已建立",
+                "直接访问",
+                "跟随默认线路",
+            ]:
+                it.setForeground(
+                    QColor(
+                        {
+                            "跟随默认线路": "#235fba",
+                            "直接访问": "#00816a",
+                            "上游": "#235fba",
+                            "直连": "#00816a",
+                            "拒绝": "#b65325",
+                            "停用": "#8895a5",
+                            "已建立": "#007569",
+                        }[v]
+                    )
+                )
+            t.setItem(i, j, it)
+    t.setUpdatesEnabled(True)
+
+
+class ProfileDialog(QDialog):
+    def __init__(self, parent, original=None):
+        super().__init__(parent)
+        self.setWindowTitle("编辑线路" if original else "添加线路")
+        self.setMinimumWidth(545)
+        self.setMaximumWidth(650)
+        self.original = original
+        lay = box(margin=22, gap=12)
+        self.setLayout(lay)
+        self.brands = combo(["自动识别 / 手动填写"] + [x[0] for x in routes.FAMILIES])
+        self.guidance = label("", "note", True)
+        self.name = line("例如  工作 VPN、游戏线路、日常代理")
+        self.name.setToolTip("请输入 1–32 个字符")
+        self.proto = combo(routes.KINDS)
+        self.port = PortField()
+        self.port.setRange(0, 65535)
+        self.port.setValue(0)
+        self.port.setSpecialValueText("请填写")
+        self.port.setMinimumWidth(125)
+        self.port.setAccessibleName("本机代理端口")
+        self.bind = Choice()
+        self.bind.setEditable(True)
+        self.bind.lineEdit().setCursor(Qt.IBeamCursor)
+        self.bind.setAccessibleName("网卡名称")
+        self.bind.lineEdit().setPlaceholderText("选择网卡或填写完整名称")
+        self.detected = Choice()
+        self.detected.setMinimumWidth(340)
+        self.detected.setSizeAdjustPolicy(
+            QComboBox.AdjustToMinimumContentsLengthWithIcon
+        )
+        self.detected.setMaxVisibleItems(9)
+        self.fill_port = btn("填入端口", self.pick)
+        self.info = label("", "note", True)
+        self.portbox = QWidget()
+        pl = box(gap=8)
+        self.portbox.setLayout(pl)
+        pl.addLayout(
+            row(label("本机代理"), label("127.0.0.1", "green"), self.port, None)
+        )
+        pl.addLayout(row(self.detected, self.fill_port))
+        pl.addWidget(
+            label(
+                "候选只表示本机有进程监听，可能是控制或管理端口。请在客户端核对协议与代理端口。",
+                "note",
+                True,
+            )
+        )
+        lay.addLayout(
+            row(label("客户端参考"), self.brands, None, btn("重新检测", self.scan))
+        )
+        lay.addWidget(self.guidance)
+        lay.addLayout(row(label("线路名称"), self.name))
+        lay.addLayout(row(label("接入方式"), self.proto, None))
+        lay.addWidget(self.portbox)
+        lay.addWidget(self.bind)
+        lay.addWidget(self.info)
+        lay.addLayout(
+            row(
+                None,
+                btn("取消", self.reject),
+                btn("保存线路", self.store_route, "main"),
+            )
+        )
+        self.proto.currentIndexChanged.connect(self.kind_change)
+        self.brands.currentIndexChanged.connect(self.choose)
+        self.scan()
+        self.choose()
+        self.name.setFocus()
+        if original:
+            self.name.setText(original["name"])
+            self.proto.setCurrentText(original["kind"])
+            if "port" in original:
+                self.port.setValue(original["port"])
+            else:
+                self.bind.setCurrentText(original["adapter"])
+        self.kind_change()
+
+    def scan(self):
+        try:
+            self.ports = routes.candidates(win.read(), self.parent().c["listen"])
+            old = self.bind.currentText()
+            self.bind.clear()
+            for n, up in sorted(routes.interfaces().items(), key=lambda x: not x[1]):
+                self.bind.addItem(n)
+                self.bind.setItemData(
+                    self.bind.count() - 1, "在线" if up else "未连接", Qt.ToolTipRole
+                )
+            self.bind.setCurrentText(old)
+            self.fill_candidates()
+        except Exception as e:
+            QMessageBox.warning(self, "读取失败", str(e))
+
+    def fill_candidates(self):
+        group = self.brands.currentText()
+        self.detected.clear()
+        for p, exe, system in getattr(self, "ports", []):
+            brand, kind = routes.family(exe)
+            if self.brands.currentIndex() and brand != group:
+                continue
+            if kind == "游戏" and not system:
+                continue
+            flag = "系统代理" if system else "候选"
+            self.detected.addItem(f"{flag}   ·   {exe}   ·   {p}", (p, exe, system))
+        available = bool(self.detected.count())
+        self.fill_port.setEnabled(available)
+        self.detected.setEnabled(available)
+        if not available:
+            self.detected.addItem("未找到候选，可手动填写")
+
+    def pick(self):
+        item = self.detected.currentData()
+        if not item:
+            return
+        p, exe, system = item
+        self.port.setValue(p)
+        if system:
+            self.proto.setCurrentText("HTTP")
+        if not self.name.text():
+            self.name.setText(exe.removesuffix(".exe"))
+
+    def choose(self):
+        i = self.brands.currentIndex()
+        kind = routes.FAMILIES[i - 1][2] if i else "通用"
+        if i:
+            self.proto.setCurrentIndex(2 if kind in ["网卡", "游戏"] else 0)
+        self.guidance.setText(
+            {
+                "代理": "请核对客户端的 HTTP、混合或 SOCKS5 端口。混合端口可选 HTTP。使用 TUN 时也可选择网卡。",
+                "通用": "有代理端口可选 HTTP 或 SOCKS5。只有虚拟网卡时，连接 VPN 后选择对应网卡。客户端名称仅作提示。",
+                "网卡": "先在客户端建立连接，再选对应的 Windows 网卡。若只有系统级路由，可选择“直接访问”跟随 Windows。",
+                "游戏": "仅当客户端公开可用的网卡或代理端口时才能接入。专用游戏通道及 UDP 仍在原客户端配置，不要填写控制端口。",
+            }[kind]
+        )
+        self.fill_candidates()
+
+    def kind_change(self):
+        i = self.proto.currentIndex()
+        self.bind.setVisible(i == 2)
+        self.portbox.setVisible(i != 2)
+        self.info.setText(
+            [
+                "适用于免认证 HTTP 代理，HTTPS 通过 CONNECT 隧道。",
+                "适用于免认证 SOCKS5，目标域名交由代理解析。",
+                "按网卡名称绑定出站 TCP 连接。DNS 使用系统设置，网卡断开时不会切换到其他线路。",
+            ][i]
+        )
+
+    def store_route(self):
+        try:
+            k = self.proto.currentText()
+            if self.proto.currentIndex() != 2 and self.port.value() == 0:
+                raise ValueError("请填写有效的本机代理端口")
+            self.entry = routes.profile(
+                self.name.text(),
+                k,
+                self.bind.currentText()
+                if self.proto.currentIndex() == 2
+                else self.port.value(),
+            )
+            if (
+                "adapter" in self.entry
+                and self.entry["adapter"] not in routes.interfaces()
+            ):
+                raise ValueError("未找到该网卡，请连接后重新检测。")
+            if self.entry.get("port") == self.parent().c["listen"]:
+                raise ValueError("不能把入口自身设为上游")
+        except Exception as e:
+            return QMessageBox.warning(self, "请检查线路", str(e))
+        self.accept()
+
+
+class Editor(QDialog):
+    def __init__(self, parent, r):
+        super().__init__(parent)
+        self.setWindowTitle("分流规则")
+        self.setMinimumWidth(535)
+        l = box(margin=22, gap=14)
+        self.setLayout(l)
+        self.kind = combo(rt.LABELS, r["kind"])
+        self.value = line("")
+        self.value.setText(r["value"])
+        self.names = [x["name"] for x in parent.c["profiles"]]
+        self.action = combo(rt.ACTIONS + self.names, r["action"])
+        self.action.aliases = {"上游": "跟随默认线路", "直连": "直接访问"}
+        self.action.setMinimumWidth(156)
+        self.action.setMaximumWidth(260)
+        self.action.setToolTip(
+            "选择“跟随默认线路”可随首页设置切换，选择具体名称会固定线路。"
+        )
+        self.on = QCheckBox("启用")
+        self.on.setChecked(r["enabled"])
+        self.hint = label("", "note", True)
+        self.pick = btn("浏览 EXE", self.file)
+        self.running = btn("运行中", self.apps)
+        l.addLayout(row(label("匹配类型"), self.kind, None, label("线路"), self.action))
+        l.addLayout(row(self.value, self.pick, self.running))
+        l.addWidget(self.hint)
+        l.addLayout(
+            row(
+                self.on,
+                None,
+                btn("取消", self.reject),
+                btn("保存规则", self.done_rule, "main"),
+            )
+        )
+        self.kind.currentIndexChanged.connect(self.changed)
+        self.changed()
+        self.value.setFocus()
+        self.value.selectAll()
+
+    def changed(self):
+        i = self.kind.currentIndex()
+        self.value.setPlaceholderText(
+            [
+                "例如 github.com",
+                "例如 chrome.exe",
+                "例如 192.0.2.0/24",
+                "例如 443 或 8000-8080",
+            ][i]
+        )
+        self.value.setAccessibleName(self.kind.currentText() + "匹配内容")
+        self.pick.setVisible(i == 1)
+        self.running.setVisible(i == 1)
+        self.hint.setText(
+            [
+                "域名包含子域名。例如 github.com 匹配根域及子域，*.github.com 只匹配子域。",
+                "按进程文件名匹配。应用须已使用本机代理入口，完全绕过代理的请求无法匹配。",
+                "仅匹配请求中直接提供的 IP，例如 203.0.113.0/24。不会为匹配规则额外解析域名。",
+                "输入一个 TCP 目标端口或连续范围，例如 443 或 8000-8080。",
+            ][i]
+        )
+
+    def file(self):
+        p = QFileDialog.getOpenFileName(self, "选择程序", "", "应用程序 (*.exe)")[0]
+        if p:
+            self.value.setText(Path(p).name)
+
+    def apps(self):
+        names = sorted(
+            {
+                p.info["name"]
+                for p in rt.psutil.process_iter(["name"])
+                if (p.info["name"] or "").lower().endswith(".exe")
+            },
+            key=str.lower,
+        )
+        picker = QDialog(self)
+        picker.setWindowTitle("选择运行中的进程")
+        picker.setMinimumWidth(420)
+        layout = box(margin=20, gap=12)
+        picker.setLayout(layout)
+        query = line("搜索进程名称")
+        listing = combo(names)
+        listing.setPlaceholderText("没有匹配的进程")
+        accept = btn("选择", picker.accept, "main")
+        accept.setDefault(True)
+
+        def narrow(text):
+            listing.clear()
+            listing.addItems([v for v in names if text.casefold() in v.casefold()])
+            accept.setEnabled(bool(listing.count()))
+
+        query.textChanged.connect(narrow)
+        layout.addWidget(query)
+        layout.addWidget(listing)
+        layout.addLayout(row(None, btn("取消", picker.reject), accept))
+        query.setFocus()
+        if picker.exec() == QDialog.Accepted and listing.currentText():
+            self.value.setText(listing.currentText())
+
+    def done_rule(self):
+        try:
+            self.result_rule = rt.validate(
+                rt.rule(
+                    self.kind.currentText(),
+                    self.value.text(),
+                    self.action.currentText(),
+                    self.on.isChecked(),
+                ),
+                self.names,
+            )
+        except Exception as e:
+            return QMessageBox.warning(self, "请检查规则", str(e))
+        self.accept()
+
+
+class Window(QMainWindow):
+    event_in = Signal(object)
+    tested = Signal(int, str)
+
+    def __init__(self, c):
+        super().__init__()
+        self.c = c
+        self.router = None
+        self.records = []
+        self.failures = []
+        self.filtered = []
+        self.stats = [0, 0, 0, 0]
+        self.quitting = False
+        self.setWindowTitle("网络分流管理器  ·  RouteDesk")
+        self.setMinimumSize(972, 640)
+        area = QApplication.primaryScreen().availableGeometry()
+        self.resize(min(1160, area.width() - 24), min(770, area.height() - 60))
+        canvas = QWidget()
+        canvas.setObjectName("canvas")
+        self.setCentralWidget(canvas)
+        root = box(True, gap=0)
+        canvas.setLayout(root)
+        rail = QFrame()
+        rail.setObjectName("rail")
+        rail.setFixedWidth(200)
+        menu = box(margin=15, gap=7)
+        rail.setLayout(menu)
+        root.addWidget(rail)
+        menu.addSpacing(11)
+        mark = label()
+        mark.setPixmap(
+            logo().scaled(37, 37, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+        )
+        menu.addLayout(row(mark, label("RouteDesk", "brand"), None))
+        menu.addSpacing(24)
+        self.stack = QStackedWidget()
+        root.addWidget(self.stack, 1)
+        self.nav = []
+        for i, t in enumerate(
+            ["网络概览", "分流规则", "连接记录", "线路诊断", "线路管理", "接入与设置"]
+        ):
+            b = btn("   " + t, lambda i=i: self.page(i), "nav")
+            b.setCheckable(True)
+            pix = QPixmap(48, 48)
+            pix.fill(Qt.transparent)
+            a = QPainter(pix)
+            a.setPen(QColor("#c6ebe6"))
+            a.setFont(QFont("Segoe MDL2 Assets", 21))
+            a.drawText(
+                pix.rect(),
+                Qt.AlignCenter,
+                chr([0xE80F, 0xE9D9, 0xE81C, 0xE9D2, 0xE968, 0xE713][i]),
+            )
+            a.end()
+            b.setIcon(QIcon(pix))
+            b.setIconSize(QSize(20, 20))
+            self.nav.append(b)
+            menu.addWidget(b)
+        menu.addStretch()
+        self.railinfo = label("", "dim", True)
+        menu.addWidget(self.railinfo)
+        menu.addSpacing(6)
+        menu.addWidget(label("本机分流管理器   v2.2", "dim"))
+        self.overview()
+        self.rules_page()
+        self.logs_page()
+        self.tests_page()
+        self.profiles_page()
+        self.settings_page()
+        self.find_action = QShortcut(QKeySequence.Find, self)
+        self.find_action.activated.connect(self.focus_search)
+        self.page(0)
+        self.refresh_rules()
+        self.event_in.connect(self.record)
+        self.tested.connect(self.result)
+        self.tray = QSystemTrayIcon(self.windowIcon(), self)
+        self.tray.setToolTip("RouteDesk 网络分流管理器")
+        m = QMenu(self)
+        m.addAction("显示主窗口", self.show_main)
+        sub = m.addMenu("切换模式")
+        for mode in rt.MODES:
+            sub.addAction(
+                mode, lambda checked=False, v=mode: self.mode.setCurrentText(v)
+            )
+        m.addAction("恢复系统代理", self.release)
+        m.addSeparator()
+        m.addAction("退出并恢复", self.quit)
+        self.tray.setContextMenu(m)
+        self.tray.activated.connect(
+            lambda r: (
+                self.show_main()
+                if r in (QSystemTrayIcon.Trigger, QSystemTrayIcon.DoubleClick)
+                else None
+            )
+        )
+        self.tray.show()
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self.tick)
+        self.timer.start(1800)
+        self.start()
+        self.tick()
+        self.draw_logs()
+
+    def focus_search(self):
+        if self.stack.currentIndex() not in (1, 2):
+            self.page(2)
+        edit = self.search if self.stack.currentIndex() == 1 else self.logsearch
+        edit.setFocus()
+        edit.selectAll()
+
+    def page(self, i):
+        if i == 2:
+            self.draw_logs()
+        if i == 3:
+            self.sim()
+        if i == 4:
+            self.update_profiles()
+        for j, b in enumerate(self.nav):
+            b.setChecked(j == i)
+        self.stack.setCurrentIndex(i)
+
+    def pane(self, title, sub):
+        w = QWidget()
+        l = box(margin=26, gap=14)
+        w.setLayout(l)
+        self.stack.addWidget(w)
+        l.addWidget(label(title, "h1"))
+        l.addWidget(label(sub, "note", True))
+        return l
+
+    def overview(self):
+        l = self.pane(
+            "网络概览",
+            "直接访问会沿用 Windows 路由。你可以为不同的网站和应用指定代理或 VPN 网卡。",
+        )
+        self.overview_layout = l
+        g = card(l)
+        self.options_layout = g
+        self.engine = label("", "h2")
+        self.switch = btn("", self.toggle)
+        self.system = btn("", self.toggle_system, "main")
+        g.addLayout(row(self.engine, None, self.switch, self.system))
+        self.sysinfo = label("", "note", True)
+        g.addWidget(self.sysinfo)
+        self.mode = combo(rt.MODES, self.c["mode"])
+        self.mode.aliases = {"全部上游": "全部使用默认线路", "全部直连": "全部直接访问"}
+        self.mode.setMinimumWidth(185)
+        self.mode.setAccessibleName("运行模式")
+        self.mode.currentTextChanged.connect(self.change_mode)
+        self.fallback = combo(rt.ACTIONS[:2], self.c["fallback"])
+        self.fallback.aliases = {"直连": "直接访问", "上游": "跟随默认线路"}
+        self.fallback.setMinimumWidth(148)
+        self.fallback.setAccessibleName("未匹配规则时")
+        self.fallback.currentTextChanged.connect(self.change_fallback)
+        self.upstatus = label("", "green")
+        g.addLayout(
+            row(
+                label("运行模式"),
+                self.mode,
+                label("未匹配规则时"),
+                self.fallback,
+                None,
+                self.upstatus,
+            )
+        )
+        self.activebox = combo([])
+        self.activebox.setAccessibleName("默认线路")
+        self.activebox.setPlaceholderText("请添加线路")
+        self.activebox.currentTextChanged.connect(self.activate_route)
+        self.activebox.setMinimumWidth(185)
+        self.activebox.setMaximumWidth(280)
+        g.addLayout(
+            row(
+                label("默认线路"),
+                self.activebox,
+                None,
+                btn("管理线路  →", lambda: self.page(4)),
+            )
+        )
+        self.explain = label("", "note", True)
+        g.addWidget(self.explain)
+        self.explanation()
+        counts = box(True, gap=12)
+        l.addLayout(counts)
+        self.nums = []
+        for t, tint in zip(
+            ["直连成功", "代理 / 网卡成功", "规则拒绝", "连接失败"],
+            ["#00796a", "#275eab", "#8e5d26", "#ae4253"],
+        ):
+            idx = len(self.nums) + 1
+            metric = btn("", lambda idx=idx: self.show_records(idx), "metric")
+            metric.setMinimumWidth(135)
+            metric.setAccessibleName(t + "，查看记录")
+            metric.setToolTip("查看" + t + "的记录")
+            k = box(margin=14, gap=3)
+            metric.setLayout(k)
+            k.addLayout(row(label(t, "note"), None, label("→", "note")))
+            num = label("0", "big")
+            num.setStyleSheet("color:" + tint)
+            k.addWidget(num)
+            for child in metric.findChildren(QLabel):
+                child.setAttribute(Qt.WA_TransparentForMouseEvents)
+            counts.addWidget(metric, 1)
+            self.nums.append(num)
+        self.last_fail = btn("", lambda: self.show_records(4), "lastFail")
+        self.last_fail.setMinimumWidth(0)
+        self.last_fail.setSizePolicy(
+            self.last_fail.sizePolicy().Policy.Ignored,
+            self.last_fail.sizePolicy().Policy.Fixed,
+        )
+        self.last_fail.hide()
+        l.addWidget(self.last_fail)
+        c = card(l, 1)
+        c.addLayout(
+            row(
+                label("最近连接", "h2"),
+                None,
+                btn("查看全部  →", lambda: self.show_records(0)),
+            )
+        )
+        self.recent_layout = c
+        self.recent = table(
+            [("时间", 90), ("进程", 145), ("目标", 0), ("线路", 116), ("结果", 145)]
+        )
+        self.recent.setMinimumHeight(38)
+        self.empty = label(
+            "暂无请求。可先在「线路诊断」测试本机入口，无需改变系统设置。", "note", True
+        )
+        c.addWidget(self.empty)
+        c.addWidget(self.recent, 1)
+        self.recent.cellDoubleClicked.connect(
+            lambda i, j: self.show_detail(self.recent, i)
+        )
+
+    def rules_page(self):
+        l = self.pane(
+            "分流规则",
+            "自上而下，首条命中生效。内网保护优先。新增规则置顶，修改仅影响后续连接。",
+        )
+        c = card(l, 1)
+        self.search = line("搜索域名、程序名或线路")
+        self.search.textChanged.connect(self.refresh_rules)
+        self.filter = combo(["全部类型"] + rt.LABELS)
+        self.filter.currentTextChanged.connect(self.refresh_rules)
+        c.addLayout(
+            row(
+                self.search,
+                self.filter,
+                btn("＋  新增规则", lambda: self.edit(True), "main"),
+            )
+        )
+        self.rules = table(
+            [
+                ("优先级", 80),
+                ("状态", 80),
+                ("类型", 105),
+                ("匹配内容", 0),
+                ("线路", 150),
+            ]
+        )
+        self.rules.cellDoubleClicked.connect(lambda *_: self.edit(False))
+        c.addWidget(self.rules, 1)
+        self.total = label("", "note")
+        c.addLayout(
+            row(
+                self.total,
+                None,
+                btn("上移", lambda: self.modify(-1)),
+                btn("下移", lambda: self.modify(1)),
+                btn("启用 / 停用", lambda: self.modify(0)),
+                btn("编辑", lambda: self.edit(False)),
+                btn("删除", lambda: self.modify(2)),
+            )
+        )
+
+    def logs_page(self):
+        l = self.pane(
+            "连接记录",
+            "双击一行查看完整信息和原始错误。记录仅保存在内存，最近 500 条连接和最近 100 条失败分别保留。",
+        )
+        c = card(l, 1)
+        self.logsearch = line("搜索目标、进程、规则或错误")
+        self.logsearch.textChanged.connect(self.draw_logs)
+        self.logging = QCheckBox("记录连接")
+        self.logging.setChecked(self.c["log"])
+        self.logging.clicked.connect(self.log_change)
+        self.result_filter = combo(info.FILTERS)
+        self.result_filter.currentIndexChanged.connect(self.draw_logs)
+        c.addLayout(
+            row(
+                self.result_filter,
+                self.logsearch,
+                self.logging,
+                btn("清空记录", self.clear),
+            )
+        )
+        self.log_summary = label("", "note", True)
+        c.addLayout(row(self.log_summary, btn("查看详情", self.selected_detail)))
+        self.logs = table(
+            [
+                ("时间", 88),
+                ("进程", 130),
+                ("目标", 0),
+                ("线路", 110),
+                ("命中规则", 114),
+                ("结果", 147),
+                ("毫秒", 72),
+            ]
+        )
+        c.addWidget(self.logs, 1)
+        self.logs.cellDoubleClicked.connect(lambda i, j: self.show_detail(self.logs, i))
+
+    def tests_page(self):
+        l = self.pane(
+            "线路诊断",
+            "规则预览不会发送请求。连通性测试会分别通过直连、所选线路和本机入口访问所填站点。",
+        )
+        c = card(l)
+        c.addWidget(label("规则预览", "h2"))
+        self.host = line("域名或 IP")
+        self.host.setText("chatgpt.com")
+        self.app = line("进程名（选填）")
+        self.dest = PortField()
+        self.dest.setRange(1, 65535)
+        self.dest.setValue(443)
+        self.dest.setAccessibleName("目标端口")
+        self.host.returnPressed.connect(self.sim)
+        self.app.returnPressed.connect(self.sim)
+        self.dest.lineEdit().returnPressed.connect(self.sim)
+        c.addLayout(
+            row(self.host, self.app, self.dest, btn("匹配规则", self.sim, "main"))
+        )
+        self.prediction = label("", "green", True)
+        c.addWidget(self.prediction)
+        self.sim()
+        d = card(l)
+        self.testbox = combo([])
+        self.testbox.setPlaceholderText("请添加线路")
+        self.testbox.setAccessibleName("对比线路")
+        self.testbox.setMinimumWidth(160)
+        self.testbox.setMaximumWidth(265)
+        self.testbox.currentTextChanged.connect(self.clear_result)
+        d.addLayout(
+            row(
+                label("HTTPS 连通性", "h2"),
+                None,
+                label("对比线路"),
+                self.testbox,
+                btn("管理线路", lambda: self.page(4)),
+            )
+        )
+        self.testhost = line("仅输入域名，不含路径")
+        self.testhost.setText("chatgpt.com")
+        self.testhost.textChanged.connect(self.clear_result)
+        self.testbtn = btn("开始对比", self.test, "main")
+        self.testhost.returnPressed.connect(self.testbtn.click)
+        d.addLayout(row(self.testhost, self.testbtn))
+        self.out = []
+        for name in ["直接连接", "所选线路", "本机入口"]:
+            v = label("等待测试", "note", True)
+            self.out.append(v)
+            d.addLayout(row(label(name), None, v))
+        d.addWidget(
+            label(
+                "测试访问 443 端口。收到 401、403 或 405 也代表服务有响应。入口测试使用管理器自身的进程名。",
+                "note",
+                True,
+            )
+        )
+        l.addStretch()
+
+    def profiles_page(self):
+        l = self.pane(
+            "线路管理",
+            "保存多条本机代理或 VPN 网卡。选择“跟随默认线路”的规则会随默认设置切换，指定名称的规则固定使用该线路。",
+        )
+        c = card(l, 1)
+        self.detected_apps = label("", "note", True)
+        c.addLayout(
+            row(
+                label("已保存的线路", "h2"),
+                None,
+                btn("刷新状态", self.update_profiles),
+                btn("＋  添加线路", lambda: self.profile_edit(True), "main"),
+            )
+        )
+        c.addWidget(self.detected_apps)
+        self.ptable = table(
+            [
+                ("默认", 70),
+                ("名称", 0),
+                ("接入方式", 110),
+                ("地址或网卡", 0),
+                ("状态", 106),
+            ]
+        )
+        self.ptable.cellDoubleClicked.connect(lambda *_: self.profile_edit(False))
+        c.addWidget(self.ptable, 1)
+        c.addLayout(
+            row(
+                btn("设为默认", self.profile_default),
+                btn("诊断此线路", self.profile_test),
+                None,
+                btn("编辑", lambda: self.profile_edit(False)),
+                btn("移除", self.profile_remove),
+            )
+        )
+        d = card(l)
+        d.addWidget(label("选择接入方式", "h2"))
+        d.addWidget(
+            label(
+                "本机代理    ·    在客户端确认 HTTP、混合或 SOCKS5 端口，混合端口可按 HTTP 接入。\nVPN 网卡   ·    连接后选择虚拟网卡。直连跟随 Windows 路由，可能仍经过 VPN。\n游戏加速    ·    仅接入公开的代理端口或可用网卡。专用游戏通道与 UDP 由原客户端处理。",
+                "note",
+                True,
+            )
+        )
+        self.update_profiles()
+
+    def update_profiles(self):
+        self.explanation()
+        self.nextcheck = 0
+        self.activebox.blockSignals(True)
+        self.activebox.clear()
+        self.activebox.addItems([x["name"] for x in self.c["profiles"]])
+        self.activebox.setCurrentText(self.c["active"])
+        self.activebox.setEnabled(bool(self.c["profiles"]))
+        self.activebox.blockSignals(False)
+        previous = self.testbox.currentText() if getattr(self, "pending", 0) else ""
+        self.testbox.clear()
+        self.testbox.addItems([x["name"] for x in self.c["profiles"]])
+        self.testbox.setCurrentText(previous or self.c["active"])
+        self.testbtn.setEnabled(
+            bool(self.c["profiles"]) and not getattr(self, "pending", 0)
+        )
+        self.testbox.setEnabled(not getattr(self, "pending", 0))
+        i = self.ptable.currentRow()
+        rows = []
+        for r in self.c["profiles"]:
+            rows.append(
+                (
+                    "●" if r["name"] == self.c["active"] else "",
+                    r["name"],
+                    r["kind"],
+                    routes.display(r),
+                    routes.status(r),
+                )
+            )
+        fill(self.ptable, rows)
+        if rows:
+            self.ptable.selectRow(min(max(0, i), len(rows) - 1))
+        try:
+            found = routes.running()
+            self.detected_apps.setText(
+                (
+                    "进程线索    "
+                    + "   ·   ".join(list(found)[:4])
+                    + "   （请核对实际接入方式）"
+                )
+                if found
+                else "未发现已知客户端进程。可手动添加代理或选择网卡。"
+            )
+        except OSError:
+            self.detected_apps.setText("可手动添加线路")
+
+    def profile_index(self):
+        i = self.ptable.currentRow()
+        if i < 0:
+            self.message("请先添加或选择一条线路。")
+        return i
+
+    def profile_test(self):
+        i = self.profile_index()
+        if i < 0:
+            return
+        if getattr(self, "pending", 0):
+            return self.message("请等待当前测试结束")
+        self.testbox.setCurrentText(self.c["profiles"][i]["name"])
+        self.page(3)
+
+    def activate_route(self, name):
+        if not name or name == self.c["active"]:
+            return
+        self.commit(active=name)
+        self.update_profiles()
+        self.tick()
+
+    def profile_default(self):
+        i = self.profile_index()
+        if i >= 0:
+            self.activate_route(self.c["profiles"][i]["name"])
+
+    def profile_edit(self, new):
+        rows = copy.deepcopy(self.c["profiles"])
+        i = len(rows) if new else self.profile_index()
+        if i < 0:
+            return
+        dlg = ProfileDialog(self, None if new else rows[i])
+        if dlg.exec() != QDialog.Accepted:
+            return
+        r = dlg.entry
+        rules = copy.deepcopy(self.c["rules"])
+        active = self.c["active"]
+        if new:
+            rows.append(r)
+            if not active:
+                active = r["name"]
+        else:
+            old = rows[i]["name"]
+            if active == old:
+                active = r["name"]
+            for rule in rules:
+                if rule["action"] == old:
+                    rule["action"] = r["name"]
+            rows[i] = r
+        if self.commit(profiles=rows, active=active, rules=rules):
+            self.update_profiles()
+            self.ptable.selectRow(i)
+            self.refresh_rules()
+            self.tick()
+
+    def profile_remove(self):
+        i = self.profile_index()
+        if i < 0:
+            return
+        rows = self.c["profiles"].copy()
+        old = rows.pop(i)["name"]
+        if any(r["action"] == old for r in self.c["rules"]):
+            return self.message("有规则固定使用这条线路，请先修改相关规则。")
+        if self.c["active"] == old and rows:
+            return self.message("请先设定其他默认线路。")
+        if not self.ask(
+            "移除 "
+            + old
+            + "？"
+            + ("没有可用线路时，发往上游的请求会失败。" if not rows else "")
+        ):
+            return
+        if self.commit(profiles=rows, active=self.c["active"] if rows else ""):
+            self.update_profiles()
+            self.tick()
+
+    def settings_page(self):
+        l = self.pane(
+            "接入与设置",
+            "默认只监听本机。启用系统代理前会备份当前用户的 Windows 手动代理，正常退出时恢复。",
+        )
+        c = card(l)
+        c.addWidget(label("本机入口与线路", "h2"))
+        self.listen = PortField()
+        self.listen.setRange(1, 65535)
+        self.listen.setValue(self.c["listen"])
+        self.listen.setMinimumWidth(112)
+        self.listen.setAccessibleName("本机入口端口")
+        c.addLayout(
+            row(
+                label("入口端口"),
+                self.listen,
+                btn("应用端口", self.ports, "main"),
+                None,
+                btn("管理代理与 VPN", lambda: self.page(4)),
+            )
+        )
+        self.endpoint = label("", "green")
+        c.addLayout(
+            row(
+                self.endpoint,
+                None,
+                btn("复制地址", lambda: QApplication.clipboard().setText(self.url())),
+            )
+        )
+        c.addWidget(
+            label(
+                "支持 HTTP 和 HTTPS CONNECT。修改入口端口会中断现有连接。上游可使用本机代理或指定网卡。",
+                "note",
+                True,
+            )
+        )
+        d = card(l)
+        d.addWidget(label("按应用接入", "h2"))
+        d.addWidget(
+            label(
+                "可以在软件代理设置中填写上面的地址，或通过下方按钮启动支持 HTTP_PROXY / HTTPS_PROXY 的应用。已运行的单实例程序需先完全退出。",
+                "note",
+                True,
+            )
+        )
+        d.addLayout(row(btn("选择 EXE 并通过入口启动", self.launch), None))
+        d.addWidget(
+            label(
+                "自带代理、绕过系统设置的程序及 UDP 不受系统接入控制。Codex 已单独指定代理时会沿用原设置。",
+                "note",
+                True,
+            )
+        )
+        e = card(l)
+        e.addWidget(label("配置与恢复", "h2"))
+        e.addLayout(
+            row(
+                btn("导出配置", self.export),
+                btn("导入配置", self.load),
+                btn("恢复预设", self.reset),
+                None,
+                btn("恢复系统代理", self.release),
+            )
+        )
+        e.addWidget(
+            label(
+                "配置保存在 %LOCALAPPDATA%\\RouteDesk。关闭窗口最小化至托盘，右键托盘图标可彻底退出。",
+                "note",
+                True,
+            )
+        )
+        l.addStretch()
+
+    def url(self):
+        return "http://127.0.0.1:" + str(self.c["listen"])
+
+    def message(self, text):
+        QMessageBox.information(self, "RouteDesk", str(text))
+
+    def ask(self, text):
+        return (
+            QMessageBox.question(
+                self, "请确认", text, QMessageBox.Yes | QMessageBox.No, QMessageBox.No
+            )
+            == QMessageBox.Yes
+        )
+
+    def show_main(self):
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+
+    def start(self):
+        if self.router:
+            return
+        try:
+            self.router = rt.Router(self.c, self.event_in.emit)
+        except Exception as e:
+            self.message("启动失败，请检查端口是否占用。\n" + str(e))
+
+    def toggle(self):
+        if self.router:
+            if not self.release():
+                return
+            self.router.stop()
+            self.router = None
+        else:
+            self.start()
+        self.tick()
+
+    def toggle_system(self):
+        if win.STATE.exists():
+            return self.release()
+        if not self.router:
+            return
+        if not self.c["profiles"] and self.c["mode"] != "全部直连":
+            return self.message("请先在「线路管理」添加线路，或切换到全部直接访问。")
+        if self.ask(
+            "将当前 Windows 用户的手动代理改为 "
+            + self.url()
+            + "？\n\n使用系统代理的程序将按当前规则分流。未匹配请求默认走「"
+            + self.fallback.caption(self.fallback.currentIndex())
+            + "」。若其他客户端改写系统代理，管理器会提示，不会反复抢占。"
+        ):
+            try:
+                win.enable(self.c["listen"])
+            except Exception as e:
+                self.message(e)
+            self.tick()
+
+    def release(self):
+        try:
+            win.restore()
+        except Exception as e:
+            self.message("恢复失败，请检查 Windows 代理设置。\n" + str(e))
+            return False
+        self.tick()
+        return True
+
+    def tick(self):
+        on = bool(self.router)
+        state = win.read()
+        saved = win.STATE.exists()
+        addr = state["ProxyServer"] if state["ProxyEnable"] else "未启用手动代理"
+        mine = saved and addr == self.url()[7:]
+        self.engine.setText(
+            ("●  正在监听    " if on else "○  已停止    ") + self.url()[7:]
+        )
+        self.switch.setText("停止服务" if on else "启动服务")
+        self.system.setText(
+            ("恢复系统代理" if mine else "解除接管记录") if saved else "启用系统代理"
+        )
+        self.system.setEnabled(saved or on)
+        status = "已接管" if mine else ("外部代理已变更" if saved else "未接管")
+        self.railinfo.setText(
+            ("●  本机服务运行中" if on else "○  本机服务停止")
+            + "\nWindows  ·  "
+            + status
+        )
+        self.sysinfo.setText(
+            "Windows  ·  " + status + "      当前手动代理    " + str(addr)[:82]
+        )
+        self.endpoint.setText(self.url())
+        current = next(
+            (x for x in self.c["profiles"] if x["name"] == self.c["active"]), None
+        )
+        if time.monotonic() > self.nextcheck:
+            self.nextcheck = time.monotonic() + 15
+            self.health = routes.status(current)
+        color = "#00796a" if self.health in ("端口可达", "网卡在线") else "#b05627"
+        txt = "●  " + self.health + ("  ·  " + current["kind"] if current else "")
+        self.upstatus.setText(txt)
+        self.upstatus.setStyleSheet("color:" + color)
+        if self.router and self.router.fileno() < 0:
+            self.release_dead()
+        if getattr(self, "dirty", False):
+            self.draw_logs()
+
+    def release_dead(self):
+        self.router = None
+        self.release()
+
+    def commit(self, **kwargs):
+        try:
+            new = rt.check({**self.c, **kwargs})
+            rt.save(win.CONF, new)
+        except Exception as e:
+            self.message(e)
+            return False
+        self.c = new
+        if self.router:
+            self.router.c = new
+        return True
+
+    def explanation(self):
+        i = rt.MODES.index(self.c["mode"])
+        self.explain.setText(
+            [
+                "按规则顺序匹配，第一条生效。",
+                "先匹配规则，再让常用期刊网站直连。机构授权仍取决于当前网络。",
+                "先匹配规则，再将 PyPI、npm、Docker 等开发资源送至默认线路。",
+                "除本机和内网保护外，忽略所有规则，包括拒绝规则。",
+                "除本机和内网保护外，忽略所有规则，包括拒绝规则。",
+            ][i]
+        )
+        self.fallback.setEnabled(i < 3)
+        if i < 3:
+            dest = (
+                "直接访问"
+                if self.c["fallback"] == "直连"
+                else "使用 " + (self.c["active"] or "默认线路（未配置）")
+            )
+            self.explain.setText(self.explain.text() + " 未命中时" + dest + "。")
+
+    def change_fallback(self, v):
+        if not self.commit(fallback=v):
+            self.fallback.blockSignals(True)
+            self.fallback.setCurrentText(self.c["fallback"])
+            self.fallback.blockSignals(False)
+        self.explanation()
+
+    def change_mode(self, v):
+        if not self.commit(mode=v):
+            self.mode.blockSignals(True)
+            self.mode.setCurrentText(self.c["mode"])
+            self.mode.blockSignals(False)
+        self.explanation()
+
+    def refresh_rules(self, *args):
+        q = self.search.text().strip().lower()
+        k = self.filter.currentText()
+        self.indices = [
+            i
+            for i, r in enumerate(self.c["rules"])
+            if (k == "全部类型" or r["kind"] == k)
+            and q
+            in (
+                str(r).lower()
+                + {"直连": "直接访问", "上游": "跟随默认线路"}.get(r["action"], "")
+            )
+        ]
+        rows = []
+        for i in self.indices:
+            r = self.c["rules"][i]
+            rows.append(
+                (
+                    i + 1,
+                    "启用" if r["enabled"] else "停用",
+                    r["kind"],
+                    r["value"],
+                    {"上游": "跟随默认线路", "直连": "直接访问"}.get(
+                        r["action"], r["action"]
+                    ),
+                )
+            )
+        fill(self.rules, rows)
+        self.total.setText(f"显示 {len(rows)} / {len(self.c['rules'])} 条")
+
+    def selected(self):
+        row = self.rules.currentRow()
+        if row < 0 or row >= len(self.indices):
+            self.message("请先选择一条规则")
+            return None
+        return self.indices[row]
+
+    def edit(self, new):
+        i = 0 if new else self.selected()
+        if i is None:
+            return
+        rules = self.c["rules"].copy()
+        dlg = Editor(self, rt.rule("域名", "", "上游") if new else rules[i])
+        if dlg.exec() != QDialog.Accepted:
+            return
+        v = dlg.result_rule
+        for j, r in enumerate(rules):
+            if (
+                (new or i != j)
+                and r["kind"] == v["kind"]
+                and v["value"].lower() == r["value"].lower()
+            ):
+                return self.message(f"相同匹配已存在于第 {j + 1} 条，请直接编辑。")
+        if new:
+            rules.insert(0, v)
+            self.search.clear()
+            self.filter.setCurrentIndex(0)
+        else:
+            rules[i] = v
+        if self.commit(rules=rules):
+            self.refresh_rules()
+            self.rules.selectRow(0 if new else max(0, self.rules.currentRow()))
+
+    def modify(self, op):
+        i = self.selected()
+        if i is None:
+            return
+        rules = copy.deepcopy(self.c["rules"])
+        if op == 2:
+            if not self.ask("删除规则 " + rules[i]["value"] + "？"):
+                return
+            rules.pop(i)
+        elif op == 0:
+            rules[i]["enabled"] = not rules[i]["enabled"]
+        else:
+            if len(self.indices) != len(rules):
+                return self.message("请先清除筛选，再按完整列表排序。")
+            j = i + op
+            if not 0 <= j < len(rules):
+                return
+            rules[i], rules[j] = rules[j], rules[i]
+            i = j
+        if self.commit(rules=rules):
+            self.refresh_rules()
+            if i in self.indices:
+                self.rules.selectRow(self.indices.index(i))
+
+    def show_records(self, index):
+        self.logsearch.clear()
+        self.result_filter.setCurrentIndex(index)
+        self.page(2)
+        self.logs.scrollToTop()
+        if self.logs.rowCount():
+            self.logs.selectRow(0)
+
+    def selected_detail(self):
+        self.show_detail(self.logs, self.logs.currentRow())
+
+    def show_detail(self, table, row):
+        if not 0 <= row < table.rowCount():
+            return self.message("请先选择一条记录。")
+        data = table.item(row, 0).data(Qt.UserRole)
+        dlg = QDialog(self)
+        dlg.setWindowTitle(info.FILTERS[info.category(data) + 1] + "详情")
+        dlg.setMinimumWidth(510)
+        dlg.setMaximumWidth(680)
+        l = box(margin=22, gap=16)
+        dlg.setLayout(l)
+        body = label(info.details(data), "", True)
+        body.setTextInteractionFlags(
+            Qt.TextSelectableByMouse | Qt.TextSelectableByKeyboard
+        )
+        l.addWidget(body)
+        l.addLayout(
+            row(
+                None,
+                btn("复制详情", lambda: QApplication.clipboard().setText(body.text())),
+                btn("关闭", dlg.accept, "main"),
+            )
+        )
+        dlg.exec()
+
+    def record(self, r):
+        i = info.category(r)
+        self.stats[i] += 1
+        self.nums[i].setText(str(self.stats[i]))
+        if self.c["log"]:
+            self.records.insert(0, r)
+            del self.records[500:]
+            if i == 3:
+                self.failures.insert(0, r)
+                del self.failures[100:]
+                self.update_failure()
+            self.dirty = True
+
+    def update_failure(self):
+        if not self.failures:
+            self.last_fail.hide()
+            self.last_fail.setText("")
+            self.last_fail.setToolTip("")
+            return
+        r = self.failures[0]
+        text = self.last_fail.fontMetrics().elidedText(
+            info.summary(r), Qt.ElideMiddle, max(self.stack.width() - 290, 350)
+        )
+        self.last_fail.setText(
+            "最近失败    " + text.replace("&", "&&") + "     查看失败  →"
+        )
+        self.last_fail.setToolTip(info.details(r))
+        self.last_fail.show()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if hasattr(self, "recent_layout"):
+            compact = self.height() < 735
+            margin = 15 if compact else 26
+            self.overview_layout.setContentsMargins(26, margin, 26, margin)
+            self.overview_layout.setSpacing(8 if compact else 14)
+            for layout in [self.options_layout, self.recent_layout]:
+                v = 11 if compact else 18
+                layout.setContentsMargins(18, v, 18, v)
+                layout.setSpacing(7 if compact else 12)
+        if hasattr(self, "last_fail"):
+            self.update_failure()
+
+    def render_events(self, table, records, compact=False):
+        old = table.currentRow()
+        key = (
+            table.item(old, 0).data(Qt.UserRole)
+            if old >= 0 and table.item(old, 0)
+            else None
+        )
+        vals = []
+        for r in records:
+            t, a, h, route, rule, raw, ms = r
+            reason = info.reason(raw)
+            vals.append(
+                (t, a, h, route, reason)
+                if compact
+                else (t, a, h, route, rule, reason, ms)
+            )
+        fill(table, vals)
+        table.setCurrentCell(-1, -1)
+        keep = -1
+        for i, r in enumerate(records):
+            table.item(i, 0).setData(Qt.UserRole, r)
+            if key and tuple(key) == tuple(r):
+                keep = i
+            if info.category(r) == 3:
+                for j in range(table.columnCount()):
+                    item = table.item(i, j)
+                    item.setBackground(QColor("#fff4f3"))
+                    item.setToolTip(info.details(r))
+                table.item(i, 4 if compact else 5).setForeground(QColor("#a12e41"))
+        if keep >= 0:
+            table.selectRow(keep)
+
+    def draw_logs(self):
+        self.dirty = False
+        index = self.result_filter.currentIndex()
+        self.filtered = info.visible(
+            self.records, self.failures, index, self.logsearch.text()
+        )
+        self.render_events(self.logs, self.filtered)
+        self.render_events(self.recent, self.records[:6], True)
+        self.update_failure()
+        total = sum(self.stats) if index == 0 else self.stats[index - 1]
+        title = info.FILTERS[index]
+        summary = (
+            f"{title}   ·   本次运行累计 {total} 条，当前显示 {len(self.filtered)} 条"
+        )
+        if not self.c["log"]:
+            summary += "。记录已关闭，仅保留计数。"
+        elif not self.filtered and total:
+            summary += "。请检查搜索条件，或记录已清空、过期或未开启。"
+        self.log_summary.setText(summary)
+        self.empty.setVisible(not self.records)
+        self.empty.setText(
+            "暂无请求。可先在「线路诊断」测试本机入口，无需改变系统设置。"
+            if self.c["log"]
+            else "已暂停记录。仍统计本次运行的请求数。"
+        )
+
+    def clear(self):
+        self.records = []
+        self.failures = []
+        self.draw_logs()
+
+    def log_change(self, v):
+        if self.commit(log=v):
+            if not v:
+                self.clear()
+            self.draw_logs()
+
+    def sim(self):
+        try:
+            a, b = rt.match(
+                self.c, self.host.text(), self.dest.value(), self.app.text().strip()
+            )
+            self.prediction.setText(
+                (
+                    ("默认线路 → " + (self.c["active"] or "未配置"))
+                    if a == "上游"
+                    else ("直接访问" if a == "直连" else a)
+                )
+                + "   ·   "
+                + b
+            )
+        except Exception as e:
+            self.prediction.setText(str(e))
+
+    def clear_result(self):
+        if not getattr(self, "pending", 0):
+            for v in getattr(self, "out", []):
+                v.setText("等待测试")
+
+    def test(self):
+        try:
+            h = rt.hostnorm(self.testhost.text())
+        except Exception as e:
+            return self.message(e)
+        try:
+            target = routes.selected(self.c, self.testbox.currentText())
+        except OSError as e:
+            return self.message(e)
+        self.testbox.setEnabled(False)
+        self.testbtn.setEnabled(False)
+        self.testhost.setEnabled(False)
+        self.pending = 3
+
+        def task(i, p):
+            try:
+                msg = rt.probe(h, p)
+            except Exception as e:
+                msg = str(e)
+            self.tested.emit(i, msg)
+
+        for i, p in enumerate([0, target, self.c["listen"]]):
+            self.out[i].setText("测试中…")
+            if i == 2 and not self.router:
+                self.result(i, "入口已停止")
+            else:
+                threading.Thread(target=task, args=(i, p), daemon=True).start()
+
+    def result(self, i, msg):
+        self.out[i].setText(msg)
+        self.pending -= 1
+        if self.pending == 0:
+            self.testbtn.setEnabled(bool(self.c["profiles"]))
+            self.testbox.setEnabled(True)
+            self.testhost.setEnabled(True)
+
+    def apply_config(self, data):
+        try:
+            data = rt.check(data)
+            change = data["listen"] != self.c["listen"]
+            if change and win.STATE.exists():
+                return self.message("请先恢复系统代理，再更换本机入口。")
+            old = self.router
+            tmp = rt.Router(data, self.event_in.emit) if change and old else None
+            if not self.commit(**data):
+                if tmp:
+                    tmp.stop()
+                return
+            if tmp:
+                self.router = tmp
+                old.stop()
+            for x, k in [(self.mode, "mode"), (self.fallback, "fallback")]:
+                x.blockSignals(True)
+                x.setCurrentText(data[k])
+                x.blockSignals(False)
+            self.explanation()
+            self.listen.setValue(data["listen"])
+            self.update_profiles()
+            self.logging.setChecked(data["log"])
+            if not data["log"]:
+                self.clear()
+            self.refresh_rules()
+            self.tick()
+            self.message("配置已保存，新连接立即使用。")
+        except Exception as e:
+            self.message(e)
+
+    def ports(self):
+        self.apply_config(dict(self.c, listen=self.listen.value()))
+
+    def export(self):
+        f = QFileDialog.getSaveFileName(
+            self, "导出配置", "RouteDesk.json", "配置文件 (*.json)"
+        )[0]
+        if f:
+            try:
+                rt.save(f, self.c)
+            except Exception as e:
+                self.message(e)
+
+    def load(self):
+        f = QFileDialog.getOpenFileName(self, "导入配置", "", "配置文件 (*.json)")[0]
+        if not f:
+            return
+        try:
+            data = rt.check(json.loads(Path(f).read_text("utf-8-sig")))
+            if self.ask(
+                f"替换为 {len(data['rules'])} 条规则？默认线路 {data['active']}。原设置会备份。"
+            ):
+                rt.save(win.HOME / "previous.json", self.c)
+                self.apply_config(data)
+        except Exception as e:
+            self.message(e)
+
+    def reset(self):
+        if self.ask("恢复默认规则和端口？原设置备份到 previous.json。"):
+            rt.save(win.HOME / "previous.json", self.c)
+            self.apply_config(
+                dict(
+                    rt.defaults(), profiles=self.c["profiles"], active=self.c["active"]
+                )
+            )
+
+    def launch(self):
+        if not self.router:
+            return self.message("请先启动本机服务。")
+        f = QFileDialog.getOpenFileName(self, "启动指定程序", "", "应用程序 (*.exe)")[0]
+        if not f:
+            return
+        if routes.family(Path(f).name)[0] != "其他客户端":
+            return self.message("上游代理程序应独立启动。")
+        env = dict(
+            os.environ,
+            HTTP_PROXY=self.url(),
+            HTTPS_PROXY=self.url(),
+            NO_PROXY="localhost,127.0.0.1,::1",
+        )
+        try:
+            subprocess.Popen([f], cwd=str(Path(f).parent), env=env)
+        except Exception as e:
+            self.message(e)
+
+    def closeEvent(self, event):
+        if not self.quitting and self.tray.isSystemTrayAvailable():
+            event.ignore()
+            self.hide()
+            self.tray.showMessage(
+                "RouteDesk", "正在托盘运行，右键图标可退出并恢复代理。"
+            )
+        else:
+            if not self.release():
+                event.ignore()
+                return
+            self.shutdown()
+            event.accept()
+            QApplication.quit()
+
+    def shutdown(self):
+        self.timer.stop()
+        self.tray.hide()
+        if self.router:
+            self.router.stop()
+            self.router = None
+        win.restore()
+
+    def quit(self):
+        self.quitting = True
+        self.close()
+
+
+def main():
+    app = QApplication(sys.argv)
+    app.setQuitOnLastWindowClosed(False)
+    app.setStyle("Fusion")
+    app.setStyleSheet(STYLE)
+    app.setWindowIcon(QIcon(logo()))
+    if "--self-test" in sys.argv:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            win.HOME = Path(tmp)
+            win.CONF = win.HOME / "settings.json"
+            win.STATE = win.HOME / "proxy-backup.json"
+            conf = rt.defaults()
+            with socket.socket() as sk:
+                sk.bind(("127.0.0.1", 0))
+                conf["listen"] = sk.getsockname()[1]
+            w = Window(conf)
+            w.setAttribute(Qt.WA_DontShowOnScreen)
+            w.show()
+            for i in range(w.stack.count()):
+                w.page(i)
+                app.processEvents()
+            if not w.router:
+                sys.exit(2)
+            w.shutdown()
+        return
+    win.HOME.mkdir(parents=True, exist_ok=True)
+    lock = QLockFile(str(win.HOME / "manager.lock"))
+    if not lock.tryLock(100):
+        QMessageBox.information(
+            None, "RouteDesk", "程序正在运行，请双击任务栏托盘图标。"
+        )
+        return
+    try:
+        win.restore()
+        existing = win.CONF.exists()
+        raw = json.loads(win.CONF.read_text("utf-8-sig")) if existing else rt.defaults()
+        if not existing or "profiles" not in raw:
+            if existing and not (win.HOME / "v1-backup.json").exists():
+                rt.save(win.HOME / "v1-backup.json", raw)
+            rows = routes.initial(win.read(), raw["listen"], raw.get("upstream"))
+            raw.update(profiles=rows, active=rows[0]["name"] if rows else "")
+            rt.save(win.CONF, rt.check(raw))
+        c = rt.check(raw)
+        w = Window(c)
+        app.aboutToQuit.connect(w.shutdown)
+        w.show()
+        app.exec()
+    except Exception as e:
+        QMessageBox.critical(None, "启动失败", str(e) + "\n配置目录  " + str(win.HOME))
+    finally:
+        lock.unlock()
+
+
+if __name__ == "__main__":
+    main()
