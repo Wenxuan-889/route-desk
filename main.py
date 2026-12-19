@@ -1,4 +1,4 @@
-import sys, os, json, threading, copy, socket, time, subprocess
+import sys, os, json, threading, copy, socket, time, subprocess, ipaddress
 from pathlib import Path
 import windows as win
 import router as rt
@@ -616,12 +616,13 @@ class ProfileDialog(QDialog):
 
 
 class Editor(QDialog):
-    def __init__(self, parent, r):
+    def __init__(self, parent, r, preset=None):
         super().__init__(parent)
         self.setWindowTitle("分流规则")
         self.setMinimumWidth(535)
         l = box(margin=22, gap=14)
         self.setLayout(l)
+        self.preset = dict(preset or {})
         self.kind = combo(rt.LABELS, r["kind"])
         self.value = line("")
         self.value.setText(r["value"])
@@ -656,6 +657,8 @@ class Editor(QDialog):
 
     def changed(self):
         i = self.kind.currentIndex()
+        if self.preset:
+            self.value.setText(self.preset.get(self.kind.currentText(), ""))
         self.value.setPlaceholderText(
             [
                 "例如 github.com",
@@ -1036,7 +1039,13 @@ class Window(QMainWindow):
             )
         )
         self.log_summary = label("", "note", True)
-        c.addLayout(row(self.log_summary, btn("查看详情", self.selected_detail)))
+        c.addLayout(
+            row(
+                self.log_summary,
+                btn("查看详情", self.selected_detail),
+                btn("加入规则", self.selected_rule, "main"),
+            )
+        )
         self.logs = table(
             [
                 ("时间", 88),
@@ -1050,6 +1059,8 @@ class Window(QMainWindow):
         )
         c.addWidget(self.logs, 1)
         self.logs.cellDoubleClicked.connect(lambda i, j: self.show_detail(self.logs, i))
+        self.logs.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.logs.customContextMenuRequested.connect(self.log_menu)
 
     def tests_page(self):
         l = self.pane(
@@ -1632,6 +1643,93 @@ class Window(QMainWindow):
     def selected_detail(self):
         self.show_detail(self.logs, self.logs.currentRow())
 
+    def selected_rule(self):
+        self.rule_from_record(self.logs, self.logs.currentRow())
+
+    def log_menu(self, pos):
+        item = self.logs.itemAt(pos)
+        if not item:
+            return
+        row = item.row()
+        m = QMenu(self)
+        m.addAction("查看详情", lambda: self.show_detail(self.logs, row))
+        m.addAction("加入规则", lambda: self.rule_from_record(self.logs, row))
+        m.exec(self.logs.viewport().mapToGlobal(pos))
+
+    def seed_rule(self, r):
+        when, app, target, route, rule, raw, ms = r
+        host, _, port = target.rpartition(":")
+        if not host:
+            host, port = target, ""
+        host = host.strip("[]")
+        try:
+            ipaddress.ip_address(host)
+            kind = "IP / 网段"
+        except ValueError:
+            kind = "域名"
+        preset = {
+            "域名": "",
+            "软件": app if app and app != "未识别" else "",
+            "IP / 网段": "",
+            "端口": port,
+        }
+        preset[kind] = host
+        names = [x["name"] for x in self.c["profiles"]]
+        if route in ("直连", "拒绝"):
+            action = route
+        elif route in names and route != self.c["active"]:
+            action = route
+        else:
+            action = "上游"
+        return kind, preset, action
+
+    def rule_from_record(self, table, row):
+        if not 0 <= row < table.rowCount():
+            return self.message("请先选择一条记录。")
+        self.rule_from_event(table.item(row, 0).data(Qt.UserRole))
+
+    def rule_from_event(self, data):
+        kind, preset, action = self.seed_rule(data)
+        rules = copy.deepcopy(self.c["rules"])
+        names = [x["name"] for x in self.c["profiles"]]
+        base = rt.validate(rt.rule(kind, preset[kind], action), names)
+        existing = next(
+            (
+                i
+                for i, x in enumerate(rules)
+                if x["kind"] == base["kind"]
+                and x["value"].lower() == base["value"].lower()
+            ),
+            None,
+        )
+        dlg = (
+            Editor(self, base, preset)
+            if existing is None
+            else Editor(self, rules[existing])
+        )
+        if dlg.exec() != QDialog.Accepted:
+            return
+        v = dlg.result_rule
+        for j, x in enumerate(rules):
+            if (
+                j != existing
+                and x["kind"] == v["kind"]
+                and x["value"].lower() == v["value"].lower()
+            ):
+                return self.message(f"相同匹配已存在于第 {j + 1} 条，请直接编辑。")
+        if existing is None:
+            rules.insert(0, v)
+            self.search.clear()
+            self.filter.setCurrentIndex(0)
+            target = 0
+        else:
+            rules[existing] = v
+            target = min(existing, len(rules) - 1)
+        if self.commit(rules=rules):
+            self.refresh_rules()
+            self.page(1)
+            self.rules.selectRow(target)
+
     def show_detail(self, table, row):
         if not 0 <= row < table.rowCount():
             return self.message("请先选择一条记录。")
@@ -1650,11 +1748,14 @@ class Window(QMainWindow):
         l.addLayout(
             row(
                 None,
+                btn("加入规则", lambda: dlg.done(2)),
                 btn("复制详情", lambda: QApplication.clipboard().setText(body.text())),
                 btn("关闭", dlg.accept, "main"),
             )
         )
-        dlg.exec()
+        action = dlg.exec()
+        if action == 2:
+            self.rule_from_event(data)
 
     def record(self, r):
         i = info.category(r)
@@ -1963,6 +2064,34 @@ def main():
             for i in range(w.stack.count()):
                 w.page(i)
                 app.processEvents()
+            for rec, want in [
+                (
+                    (
+                        "12:00:00",
+                        "chrome.exe",
+                        "github.com:443",
+                        "直连",
+                        "#1 github.com",
+                        "已建立",
+                        42,
+                    ),
+                    ("域名", "github.com", "直连", "chrome.exe", "443"),
+                ),
+                (
+                    (
+                        "12:00:00",
+                        "svchost.exe",
+                        "49.122.47.237:80",
+                        "直连",
+                        "默认线路",
+                        "连接超时",
+                        12020,
+                    ),
+                    ("IP / 网段", "49.122.47.237", "直连", "svchost.exe", "80"),
+                ),
+            ]:
+                k, p, a = w.seed_rule(rec)
+                assert (k, p[k], a, p["软件"], p["端口"]) == want
             if not w.router:
                 sys.exit(2)
             w.shutdown()
