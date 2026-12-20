@@ -1,6 +1,6 @@
 # RouteDesk · 本机网络分流管理器
 
-**Windows x64 · 2.2**　[详细使用说明](./使用说明.md) · [分流引擎](./router.py) · [构建脚本](./build.ps1)
+**Windows x64 · 2.3**　[详细使用说明](./使用说明.md) · [分流引擎](./router.py) · [构建脚本](./build.ps1)
 
 RouteDesk 让你在同一台 Windows 电脑上，给不同应用和网站指定不同的网络线路，并查看每次连接实际命中了哪条规则。
 
@@ -46,6 +46,10 @@ RouteDesk 把这些选择保存为规则。应用接入同一个本机 HTTP 代�
 
 ![接入与设置](./docs/screenshots/06-settings.png)
 
+**软件走代理**　搜索并选择桌面软件或UWP应用，一键添加走上游的软件规则；UWP应用同时管理CheckNetIsolation回环豁免。顶部集中显示并控制系统代理与WinHTTP。
+
+![软件走代理](./docs/screenshots/08-software.png)
+
 **术语说明**　按页面分组解释全部词语的实际含义，包括本机入口、直连、跟随默认线路、运行模式、未匹配规则时等。
 
 ![术语说明](./docs/screenshots/07-glossary.png)
@@ -74,9 +78,19 @@ RouteDesk 把这些选择保存为规则。应用接入同一个本机 HTTP 代�
 curl.exe -I --max-time 20 --proxy http://127.0.0.1:17891 https://github.com/
 ```
 
-5. **选择接入范围**。只管理一个程序时，将该程序的 HTTP 和 HTTPS 代理都指向 `http://127.0.0.1:17891`，或使用「接入与设置 → 选择 EXE 并通过入口启动」。要接入遵循 Windows 系统代理的应用，在「网络概览」点击「启用系统代理」。已有 PAC 脚本时，请使用按应用接入。
+5. **选择接入范围**。只管理一个程序时，将该程序的 HTTP 和 HTTPS 代理都指向 `http://127.0.0.1:17891`，或使用「接入与设置 → 选择 EXE 并通过入口启动」。要接入遵循 Windows 系统代理的应用，在「网络概览」点击「启用系统代理」。也可以打开「软件走代理」，搜索并选择要走上游的软件，点击该行的「走代理」。已有 PAC 脚本时，请使用按应用接入。
 
 > **入口和上游是两个地址。** 应用连接 RouteDesk 的入口，RouteDesk 再连接代理客户端的上游端口。两者不能相同。SOCKS5 仅用于上游，应用端应选择 HTTP 代理。
+
+## 软件走代理与 WinHTTP
+
+「软件走代理」页面把常用的接入操作集中到一处：
+
+- **桌面软件**：搜索运行中的进程或手动选择 EXE，点击「走代理」。程序会为它添加置顶的「软件 → 上游」规则，即跟随当前默认线路。若系统代理尚未接管，会先询问是否启用。需要让软件真正进入入口：它必须遵循 Windows 系统代理，或在软件自己的代理设置中填入本机入口，或用「选择 EXE 并通过入口启动」重新打开。
+- **UWP 应用**：列表来自当前用户已安装、且在开始菜单有入口的程序包，例如 Microsoft Store。点击「走代理」会同时执行 `CheckNetIsolation LoopbackExempt -a -n=<包族名>`（需要管理员确认），允许它连接 `127.0.0.1` 的 RouteDesk 入口，再为清单中的可执行文件添加软件规则。也可以用「允许回环 / 撤销回环」单独管理回环豁免；取消走代理时，只移除本程序添加的规则和豁免。
+- **查看 WinHTTP**：页面顶部持续显示 `netsh winhttp show proxy` 的结果。「接管 WinHTTP」会把 Windows 服务使用的机器级代理指向本机入口：当前用户系统代理已经是本机入口时执行 `netsh winhttp import proxy source=ie`，否则执行 `netsh winhttp set proxy`；需要管理员确认并备份原设置。Windows 账户令牌、商店登录和更新服务走 WinHTTP 时，软件规则无法按原应用识别它们。「恢复 WinHTTP」还原接管前的状态，「重置为直连」执行 `netsh winhttp reset proxy`。
+
+**范围提醒**　软件规则只决定已经到达本机入口的请求走哪条线路，不能把绕过代理的应用强行导入。WinHTTP 是整台电脑共享的设置，不是按软件分别设置；接管后可能看到 `svchost.exe` 等进程出现在连接记录里。UWP 回环豁免同样按程序包生效，退出 RouteDesk 不会撤销它。详情见 [使用说明](./使用说明.md)。
 
 ## 选择线路
 
@@ -129,6 +143,8 @@ HTTP 和 SOCKS5 上游目前仅支持 `127.0.0.1` 上的免认证代理。客户
 | --- | --- |
 | `settings.json` | 线路、规则、端口及运行模式 |
 | `proxy-backup.json` | 接管前后的 Windows 手动代理值，完成恢复后移除 |
+| `winhttp-backup.json` | 接管前后的 WinHTTP 代理值，完成恢复后移除 |
+| `software.json` | 「软件走代理」选中的软件、由本程序添加的规则及回环豁免记录 |
 | `previous.json` | 导入配置或恢复预设前的备份 |
 | `v1-backup.json` | 从 1.0 迁移到 2.0 时保存的旧配置 |
 
@@ -142,14 +158,13 @@ python -m venv .venv
 .\.venv\Scripts\python.exe main.py
 ```
 
-测试与界面自检可单独运行。
+可单独运行内置界面自检。
 
 ```powershell
-.\.venv\Scripts\python.exe -m unittest discover -v
 .\.venv\Scripts\python.exe main.py --self-test
 ```
 
-打包前，先通过托盘退出正在运行的 RouteDesk。构建脚本会安装依赖、运行测试、重新生成 `dist\RouteDesk\`，并创建启动快捷方式。
+打包前，先通过托盘退出正在运行的 RouteDesk。构建脚本会安装依赖、运行界面自检、重新生成 `dist\RouteDesk\`，并创建启动快捷方式。
 
 ```powershell
 .\build.ps1
@@ -158,12 +173,11 @@ python -m venv .venv
 | 文件 | 职责 |
 | --- | --- |
 | [main.py](./main.py) | PySide6 桌面界面、线路管理、托盘和诊断 |
-| [controls.py](./controls.py) · [test_controls.py](./test_controls.py) | 输入控件和交互测试 |
+| [controls.py](./controls.py) | 输入框和下拉框等界面控件 |
 | [router.py](./router.py) | HTTP 入口、CONNECT 隧道、规则匹配与转发 |
 | [routes.py](./routes.py) | 线路校验、客户端识别、SOCKS5 握手与网卡绑定 |
-| [windows.py](./windows.py) | Windows 代理设置、备份与异常退出恢复 |
-| [test_router.py](./test_router.py) · [test_routes.py](./test_routes.py) | 规则、代理转发、多线路和恢复测试 |
+| [software.py](./software.py) | 运行中的桌面软件、UWP 应用与可执行文件枚举 |
+| [windows.py](./windows.py) | Windows 系统代理、WinHTTP、UWP 回环豁免、备份与异常退出恢复 |
 | [RouteDesk.spec](./RouteDesk.spec) | PyInstaller 打包配置 |
 
 第三方组件说明见 [notices](./notices/)。
-

@@ -10,9 +10,9 @@ $eap = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
 $ErrorActionPreference = $eap
 if ($LASTEXITCODE) { throw "Dependency installation failed" }
 $ErrorActionPreference = 'Continue'
-& $py -m unittest discover -v 2>&1 | Out-Host
+& $py -B main.py --self-test 2>&1 | Out-Host
 $ErrorActionPreference = $eap
-if ($LASTEXITCODE -ne 0 -and $LASTEXITCODE -ne 5) { throw "Tests failed" }
+if ($LASTEXITCODE -ne 0) { throw "Tests failed" }
 $ErrorActionPreference = 'Continue'
 & $py -m PyInstaller --clean --noconfirm --distpath dist RouteDesk.spec 2>&1 | Out-Host
 $ErrorActionPreference = $eap

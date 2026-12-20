@@ -1,6 +1,6 @@
 """Per-user proxy changes, ownership checks and crash recovery."""
 
-import ctypes as ct, winreg as wr, os, sys, json, subprocess
+import ctypes as ct, winreg as wr, os, sys, json, subprocess, re, locale
 from pathlib import Path
 import psutil
 import router as rt
@@ -8,8 +8,10 @@ import router as rt
 HOME = Path(os.environ["LOCALAPPDATA"]) / "RouteDesk"
 CONF = HOME / "settings.json"
 STATE = HOME / "proxy-backup.json"
+WHSTATE = HOME / "winhttp-backup.json"
 REG = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings"
 KEYS = ["ProxyServer", "ProxyOverride", "ProxyEnable"]
+WH_BYPASS = "localhost;127.*;[::1];<local>"
 
 
 def read():
@@ -42,8 +44,8 @@ def write(values):
         ct.windll.wininet.InternetSetOptionW(None, opt, None, 0)
 
 
-def saved():
-    return json.loads(STATE.read_text("utf8"))
+def saved(path=STATE):
+    return json.loads(Path(path).read_text("utf8"))
 
 
 def restore():
@@ -79,12 +81,7 @@ def enable(port):
         ),
     )
     try:
-        args = [sys.executable]
-        if not getattr(sys, "frozen", False):
-            args.append(str(Path(__file__).with_name("main.py")))
-        subprocess.Popen(
-            args + ["--guard", str(pid)], creationflags=subprocess.CREATE_NO_WINDOW
-        )
+        _spawn_guard(pid)
         write(after)
         if read()["ProxyServer"] != after["ProxyServer"]:
             raise RuntimeError("Windows 代理设置未生效")
@@ -93,15 +90,25 @@ def enable(port):
         raise
 
 
-def guard(pid):
+def _spawn_guard(pid, kind="system"):
+    args = [sys.executable]
+    if not getattr(sys, "frozen", False):
+        args.append(str(Path(__file__).with_name("main.py")))
+    args += ["--guard-winhttp" if kind == "winhttp" else "--guard", str(pid)]
+    subprocess.Popen(args, creationflags=subprocess.CREATE_NO_WINDOW)
+
+
+def guard(pid, kind="system"):
+    path = WHSTATE if kind == "winhttp" else STATE
+    restore_one = winhttp_restore if kind == "winhttp" else restore
     try:
-        b = saved()
+        b = saved(path)
         if b["pid"] != pid:
             return
         try:
             proc = psutil.Process(pid)
             if proc.create_time() == b["created"]:
-                while STATE.exists() and saved() == b:
+                while path.exists() and saved(path) == b:
                     try:
                         proc.wait(timeout=3)
                         break
@@ -109,7 +116,284 @@ def guard(pid):
                         continue
         except psutil.NoSuchProcess:
             pass
-        if STATE.exists() and saved() == b:
-            restore()
+        if path.exists() and saved(path) == b:
+            try:
+                restore_one()
+            except Exception:
+                pass
     except FileNotFoundError:
         pass
+
+
+# ---- WinHTTP (machine-wide proxy used by Windows services) -----------------
+
+
+class _SHELLEXECUTEINFOW(ct.Structure):
+    _fields_ = [
+        ("cbSize", ct.c_ulong),
+        ("fMask", ct.c_ulong),
+        ("hwnd", ct.c_void_p),
+        ("lpVerb", ct.c_wchar_p),
+        ("lpFile", ct.c_wchar_p),
+        ("lpParameters", ct.c_wchar_p),
+        ("lpDirectory", ct.c_wchar_p),
+        ("nShow", ct.c_int),
+        ("hInstApp", ct.c_void_p),
+        ("lpIDList", ct.c_void_p),
+        ("lpClass", ct.c_wchar_p),
+        ("hkeyClass", ct.c_void_p),
+        ("dwHotKey", ct.c_ulong),
+        ("hIcon", ct.c_void_p),
+        ("hProcess", ct.c_void_p),
+    ]
+
+
+def _decode_console(data):
+    for enc in (locale.getpreferredencoding(False), "mbcs", "utf-8"):
+        try:
+            return data.decode(enc)
+        except (UnicodeError, LookupError):
+            continue
+    return data.decode("utf-8", "replace")
+
+
+def parse_winhttp(text):
+    """Parse localized `netsh winhttp show proxy` output (zh-CN / en-US)."""
+    proxy = bypass = None
+    for raw in (text or "").splitlines():
+        s = raw.strip()
+        m = re.match(
+            r"^(?:代理服务器|Proxy Server(?:\(s\))?)\s*[:：]\s*(.+?)\s*$", s, re.I
+        )
+        if m:
+            proxy = m.group(1).strip()
+            continue
+        m = re.match(r"^(?:绕过列表|Bypass List)\s*[:：]\s*(.*?)\s*$", s, re.I)
+        if m:
+            bypass = m.group(1).strip()
+    if proxy:
+        return {"kind": "proxy", "proxy": proxy, "bypass": bypass or ""}
+    if re.search(r"Direct access|直接访问|no proxy server", text or "", re.I):
+        return {"kind": "direct"}
+    raise RuntimeError("无法识别 WinHTTP 代理设置。")
+
+
+def winhttp_read():
+    try:
+        r = subprocess.run(
+            ["netsh", "winhttp", "show", "proxy"],
+            capture_output=True,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+            timeout=10,
+        )
+    except Exception as e:
+        raise RuntimeError("读取 WinHTTP 代理设置失败：" + str(e))
+    out = _decode_console(r.stdout + b"\n" + r.stderr)
+    if r.returncode:
+        raise RuntimeError(out.strip() or "读取 WinHTTP 代理设置失败")
+    return parse_winhttp(out)
+
+
+def _runas_parameters(parameters, exe="netsh.exe"):
+    """Run a System32 tool elevated through UAC and wait for its exit code."""
+    sei = _SHELLEXECUTEINFOW()
+    sei.cbSize = ct.sizeof(sei)
+    sei.fMask = 0x00000040 | 0x00000100  # NOCLOSEPROCESS | NOASYNC
+    sei.lpVerb = "runas"
+    sei.lpFile = str(
+        Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / exe
+    )
+    sei.lpParameters = parameters
+    sei.nShow = 0  # SW_HIDE
+    shell = ct.windll.shell32
+    shell.ShellExecuteExW.argtypes = [ct.POINTER(_SHELLEXECUTEINFOW)]
+    shell.ShellExecuteExW.restype = ct.c_bool
+    if not shell.ShellExecuteExW(ct.byref(sei)):
+        err = ct.windll.kernel32.GetLastError()
+        if err == 1223:
+            raise RuntimeError("已取消管理员确认，设置未更改。")
+        raise OSError(err, "无法以管理员身份启动 " + exe)
+    k32 = ct.windll.kernel32
+    k32.WaitForSingleObject.argtypes = [ct.c_void_p, ct.c_uint]
+    k32.WaitForSingleObject.restype = ct.c_uint
+    k32.GetExitCodeProcess.argtypes = [ct.c_void_p, ct.POINTER(ct.c_ulong)]
+    k32.GetExitCodeProcess.restype = ct.c_bool
+    k32.CloseHandle.argtypes = [ct.c_void_p]
+    try:
+        if k32.WaitForSingleObject(sei.hProcess, 60000) != 0:
+            raise RuntimeError("等待管理员命令执行超时。")
+        code = ct.c_ulong()
+        k32.GetExitCodeProcess(sei.hProcess, ct.byref(code))
+        if code.value:
+            raise RuntimeError(exe + " 执行失败（退出码 %s）。" % code.value)
+    finally:
+        if sei.hProcess:
+            k32.CloseHandle(sei.hProcess)
+
+
+def _winhttp_proxy_args(state):
+    proxy = str(state.get("proxy", "")).replace('"', "")
+    bypass = str(state.get("bypass", "")).replace('"', "")
+    text = 'winhttp set proxy proxy-server="%s"' % proxy
+    if bypass:
+        text += ' bypass-list="%s"' % bypass
+    return text
+
+
+def _apply_winhttp(state):
+    if state["kind"] == "direct":
+        _runas_parameters("winhttp reset proxy")
+    else:
+        _runas_parameters(_winhttp_proxy_args(state))
+
+
+def _winhttp_same(a, b):
+    if a.get("kind") != b.get("kind"):
+        return False
+    return a.get("kind") == "direct" or a.get("proxy") == b.get("proxy")
+
+
+def winhttp_saved():
+    return saved(WHSTATE)
+
+
+def winhttp_enable(port):
+    if WHSTATE.exists():
+        raise RuntimeError("请先恢复上次 WinHTTP 设置")
+    now = winhttp_read()
+    after = {
+        "kind": "proxy",
+        "proxy": "127.0.0.1:%s" % port,
+        "bypass": WH_BYPASS,
+    }
+    if _winhttp_same(now, after):
+        raise RuntimeError("WinHTTP 已指向此入口，无法确定原始设置。请先重置为直连，或纳管现有设置。")
+    pid = os.getpid()
+    use_import = False
+    try:
+        ie = read()
+        use_import = bool(ie.get("ProxyEnable")) and ie.get("ProxyServer") == after["proxy"]
+    except Exception:
+        pass
+    rt.save(
+        WHSTATE,
+        dict(
+            before=now,
+            after=after,
+            pid=pid,
+            created=psutil.Process(pid).create_time(),
+        ),
+    )
+    try:
+        if use_import:
+            _runas_parameters("winhttp import proxy source=ie")
+        else:
+            _apply_winhttp(after)
+        if not _winhttp_same(winhttp_read(), after):
+            raise RuntimeError("WinHTTP 代理设置未生效。")
+    except Exception:
+        try:
+            _apply_winhttp(now)
+        except Exception:
+            pass
+        WHSTATE.unlink(missing_ok=True)
+        raise
+    _spawn_guard(pid, "winhttp")
+
+
+def winhttp_adopt(port):
+    """Record an existing WinHTTP setting pointing at our entry as owned."""
+    if WHSTATE.exists():
+        raise RuntimeError("已有 WinHTTP 接管记录")
+    now = winhttp_read()
+    target = "127.0.0.1:%s" % port
+    if now.get("kind") != "proxy" or now.get("proxy") != target:
+        raise RuntimeError("WinHTTP 当前没有指向本机入口")
+    pid = os.getpid()
+    rt.save(
+        WHSTATE,
+        dict(
+            before={"kind": "direct"},
+            after=now,
+            pid=pid,
+            created=psutil.Process(pid).create_time(),
+            adopted=True,
+        ),
+    )
+    _spawn_guard(pid, "winhttp")
+
+
+def winhttp_restore():
+    if not WHSTATE.exists():
+        return
+    b = winhttp_saved()
+    now = winhttp_read()
+    if _winhttp_same(now, b["after"]):
+        _apply_winhttp(b["before"])
+    WHSTATE.unlink(missing_ok=True)
+
+
+def winhttp_reset():
+    if WHSTATE.exists():
+        raise RuntimeError("请先使用「恢复 WinHTTP」还原接管前的设置。")
+    _runas_parameters("winhttp reset proxy")
+    if winhttp_read().get("kind") != "direct":
+        raise RuntimeError("WinHTTP 重置未生效。")
+
+
+# ---- UWP loopback exemptions (CheckNetIsolation) ---------------------------
+
+
+def loopback_names():
+    """Return the package-family names currently allowed to use loopback."""
+    try:
+        r = subprocess.run(
+            [
+                str(
+                    Path(os.environ.get("SystemRoot", r"C:\Windows"))
+                    / "System32"
+                    / "CheckNetIsolation.exe"
+                ),
+                "LoopbackExempt",
+                "-s",
+            ],
+            capture_output=True,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+            timeout=10,
+        )
+    except Exception as e:
+        raise RuntimeError("读取 UWP 回环豁免列表失败：" + str(e))
+    text = _decode_console(r.stdout + b"\n" + r.stderr)
+    if r.returncode:
+        raise RuntimeError(text.strip() or "读取 UWP 回环豁免列表失败")
+    names = set()
+    for line in text.splitlines():
+        m = re.match(r"^(?:(?:名称|Name)\s*)?[:：]\s*(.+?)\s*$", line.strip(), re.I)
+        if m:
+            name = m.group(1).strip()
+            if name.casefold() != "appcontainer not found":
+                names.add(name.casefold())
+    return names
+
+
+def _loopback_check(family):
+    if not re.fullmatch(r"[A-Za-z0-9.\-]+_[A-Za-z0-9]+", family or ""):
+        raise RuntimeError("无效的 UWP 程序包族名称")
+
+
+def loopback_add(family):
+    _loopback_check(family)
+    _runas_parameters(
+        "LoopbackExempt -a -n=" + family, "CheckNetIsolation.exe"
+    )
+    if family.casefold() not in loopback_names():
+        raise RuntimeError("回环豁免未生效，请检查程序包族名称。")
+
+
+def loopback_remove(family):
+    _loopback_check(family)
+    _runas_parameters(
+        "LoopbackExempt -d -n=" + family, "CheckNetIsolation.exe"
+    )
+    if family.casefold() in loopback_names():
+        raise RuntimeError("回环豁免撤销未生效。")

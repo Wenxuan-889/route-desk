@@ -2,13 +2,18 @@ import sys, os, json, threading, copy, socket, time, subprocess, ipaddress
 from pathlib import Path
 import windows as win
 import router as rt
+import software as sw
 import connection_info as info
 import routes
 from controls import Choice, TextField, PortField, FIELDS
 from PySide6.QtGui import QKeySequence, QShortcut
 
-if __name__ == "__main__" and "--guard" in sys.argv:
-    win.guard(int(sys.argv[-1]))
+if __name__ == "__main__" and (
+    "--guard" in sys.argv or "--guard-winhttp" in sys.argv
+):
+    win.guard(
+        int(sys.argv[-1]), "winhttp" if "--guard-winhttp" in sys.argv else "system"
+    )
     sys.exit()
 
 from PySide6.QtCore import Qt, QTimer, Signal, QLockFile, QSize
@@ -334,7 +339,10 @@ GLOSSARY = [
                 "启用系统代理",
                 "把当前 Windows 用户的手动代理改为本机入口，跟随系统代理的程序（如 Edge）即被分流。启用前自动备份原设置；已设置 PAC 脚本时会拒绝，避免冲突。",
             ),
-            ("恢复系统代理", "还原为启用前备份的原始设置。"),
+            (
+                "恢复系统代理",
+                "还原为启用前备份的原设置；若本程序接管过 WinHTTP，也一并还原。",
+            ),
             ("已接管", "当前系统代理正是本程序写入的值。"),
             ("未接管", "系统代理未被本程序修改过。"),
             (
@@ -342,8 +350,24 @@ GLOSSARY = [
                 "本程序接管过，但系统代理后来被其他程序改动；只提示，不抢回。",
             ),
             (
+                "WinHTTP",
+                "Windows 系统服务（如账户令牌、Windows 更新）使用的机器级代理，与当前用户的系统代理是两套设置。两者互不替代。",
+            ),
+            (
+                "接管 WinHTTP",
+                "把机器级 WinHTTP 代理设为或还原为指定设置，需要管理员确认。接管前备份到 winhttp-backup.json，正常退出、恢复系统代理或点「恢复 WinHTTP」时还原。",
+            ),
+            (
+                "纳管 WinHTTP",
+                "WinHTTP 已被手动设置成本机入口时，可交给 RouteDesk 记录并在退出时按直连恢复。纳管不会立即修改 WinHTTP。",
+            ),
+            (
+                "重置为直连",
+                "执行 netsh winhttp reset proxy，清除 WinHTTP 代理（需要管理员确认）。仅在 WinHTTP 未被本程序接管时可用。",
+            ),
+            (
                 "崩溃恢复",
-                "启用系统代理时启动一个后台守护；程序崩溃或被强杀时，守护自动还原原代理，不会留下指向已停止端口的代理。",
+                "接管系统代理或 WinHTTP 时启动一个后台守护；程序崩溃或被强杀时，守护自动还原对应代理。WinHTTP 还原可能需要再次确认管理员权限。",
             ),
             ("按应用接入", "在软件自己的代理设置里填入口地址，不改系统代理。"),
             (
@@ -356,7 +380,7 @@ GLOSSARY = [
             ),
             (
                 "配置目录",
-                "%LOCALAPPDATA%\\RouteDesk：settings.json 是配置，previous.json 是导入 / 恢复预设前的备份。",
+                "%LOCALAPPDATA%\\RouteDesk：settings.json 是配置，previous.json 是导入 / 恢复预设前的备份，proxy-backup.json 和 winhttp-backup.json 分别是系统代理与 WinHTTP 的接管备份，software.json 记录纳入“软件走代理”的软件。",
             ),
             (
                 "导出 / 导入 / 恢复预设",
@@ -416,6 +440,35 @@ GLOSSARY = [
         ],
     ),
     (
+        "软件走代理",
+        [
+            (
+                "走代理",
+                "为该软件的实际进程添加一条置顶的“软件”规则，动作是上游（跟随默认线路）。已有软件规则不会被覆盖；取消时只移除本程序添加的规则。",
+            ),
+            (
+                "UWP 应用",
+                "微软商店等应用商店打包应用运行在 AppContainer 中。它们还要通过 Windows 回环豁免才能连接 127.0.0.1 的本机入口。",
+            ),
+            (
+                "允许回环 / 撤销回环",
+                "执行 CheckNetIsolation LoopbackExempt -a 或 -d，并按程序包族名记录。修改由本程序添加的豁免会记入软件接管记录；退出程序不会撤销 UWP 回环豁免。",
+            ),
+            (
+                "进程 / 包族",
+                "桌面软件显示进程文件名；UWP 应用显示程序包族名，悬停可查看它包含的可执行文件。",
+            ),
+            (
+                "默认线路",
+                "软件规则选择“上游”时跟随概览中的默认线路。需要固定到某条线路时，到「分流规则」把该软件规则改成具体线路。",
+            ),
+            (
+                "软件走代理的限制",
+                "只有已经到达本机入口的请求才能按软件分流。若软件忽略系统代理、使用 UDP/QUIC 或自带代理，需要在其自身设置中指定入口，或通过「选择 EXE 并通过入口启动」启动。WinHTTP 系统服务仍由上方独立的 WinHTTP 接管控制。",
+            ),
+        ],
+    ),
+    (
         "作用范围与限制",
         [
             (
@@ -433,7 +486,7 @@ GLOSSARY = [
             ),
             (
                 "不改动的东西",
-                "不修改 Windows 路由表和网卡设置；系统代理只改当前用户，带备份与恢复。",
+                "不修改 Windows 路由表和网卡设置。用户系统代理只改当前用户；主动接管 WinHTTP 时会改动机器级代理，两者都带备份与恢复。",
             ),
             (
                 "单实例与托盘",
@@ -736,6 +789,7 @@ class Editor(QDialog):
 class Window(QMainWindow):
     event_in = Signal(object)
     tested = Signal(int, str)
+    uwp_ready = Signal(object)
 
     def __init__(self, c):
         super().__init__()
@@ -746,6 +800,16 @@ class Window(QMainWindow):
         self.filtered = []
         self.stats = [0, 0, 0, 0]
         self.quitting = False
+        self.wh = None
+        self.wh_error = ""
+        self.nextwh = 0.0
+        self.sw_running = []
+        self.sw_uwp = []
+        self.sw_loop = set()
+        self.sw_loading = False
+        self.sw_loaded = False
+        self.sw_error = ""
+        self.sw_loop_error = ""
         self.setWindowTitle("网络分流管理器  ·  RouteDesk")
         self.setMinimumSize(972, 640)
         area = QApplication.primaryScreen().availableGeometry()
@@ -779,6 +843,7 @@ class Window(QMainWindow):
                 "线路诊断",
                 "线路管理",
                 "接入与设置",
+                "软件走代理",
                 "术语说明",
             ]
         ):
@@ -792,7 +857,18 @@ class Window(QMainWindow):
             a.drawText(
                 pix.rect(),
                 Qt.AlignCenter,
-                chr([0xE80F, 0xE9D9, 0xE81C, 0xE9D2, 0xE968, 0xE713, 0xE897][i]),
+                chr(
+                    [
+                        0xE80F,
+                        0xE9D9,
+                        0xE81C,
+                        0xE9D2,
+                        0xE968,
+                        0xE713,
+                        0xE71D,
+                        0xE897,
+                    ][i]
+                ),
             )
             a.end()
             b.setIcon(QIcon(pix))
@@ -803,13 +879,14 @@ class Window(QMainWindow):
         self.railinfo = label("", "dim", True)
         menu.addWidget(self.railinfo)
         menu.addSpacing(6)
-        menu.addWidget(label("本机分流管理器   v2.2", "dim"))
+        menu.addWidget(label("本机分流管理器   v2.3", "dim"))
         self.overview()
         self.rules_page()
         self.logs_page()
         self.tests_page()
         self.profiles_page()
         self.settings_page()
+        self.software_page()
         self.glossary_page()
         self.find_action = QShortcut(QKeySequence.Find, self)
         self.find_action.activated.connect(self.focus_search)
@@ -817,6 +894,7 @@ class Window(QMainWindow):
         self.refresh_rules()
         self.event_in.connect(self.record)
         self.tested.connect(self.result)
+        self.uwp_ready.connect(self.got_uwp)
         self.tray = QSystemTrayIcon(self.windowIcon(), self)
         self.tray.setToolTip("RouteDesk 网络分流管理器")
         m = QMenu(self)
@@ -859,6 +937,8 @@ class Window(QMainWindow):
             self.sim()
         if i == 4:
             self.update_profiles()
+        if i == 6:
+            self.open_software()
         for j, b in enumerate(self.nav):
             b.setChecked(j == i)
         self.stack.setCurrentIndex(i)
@@ -886,6 +966,10 @@ class Window(QMainWindow):
         g.addLayout(row(self.engine, None, self.switch, self.system))
         self.sysinfo = label("", "note", True)
         g.addWidget(self.sysinfo)
+        self.whinfo = label("", "note", True)
+        self.whbtn = btn("", self.toggle_winhttp)
+        self.whreset = btn("重置为直连", self.reset_winhttp)
+        g.addLayout(row(self.whinfo, None, self.whreset, self.whbtn))
         self.mode = combo(rt.MODES, self.c["mode"])
         self.mode.aliases = {"全部上游": "全部使用默认线路", "全部直连": "全部直接访问"}
         self.mode.setMinimumWidth(185)
@@ -1294,7 +1378,7 @@ class Window(QMainWindow):
     def settings_page(self):
         l = self.pane(
             "接入与设置",
-            "默认只监听本机。启用系统代理前会备份当前用户的 Windows 手动代理，正常退出时恢复。",
+            "默认只监听本机。启用系统代理前会备份当前用户的 Windows 手动代理，正常退出时恢复。高级接管集中在「软件走代理」。",
         )
         c = card(l)
         c.addWidget(label("本机入口与线路", "h2"))
@@ -1336,7 +1420,13 @@ class Window(QMainWindow):
                 True,
             )
         )
-        d.addLayout(row(btn("选择 EXE 并通过入口启动", self.launch), None))
+        d.addLayout(
+            row(
+                btn("选择 EXE 并通过入口启动", self.launch),
+                btn("按软件选择走代理  →", lambda: self.page(6)),
+                None,
+            )
+        )
         d.addWidget(
             label(
                 "自带代理、绕过系统设置的程序及 UDP 不受系统接入控制。Codex 已单独指定代理时会沿用原设置。",
@@ -1363,6 +1453,469 @@ class Window(QMainWindow):
             )
         )
         l.addStretch()
+
+    def software_page(self):
+        l = self.pane(
+            "软件走代理",
+            "选择需要走默认线路的软件。RouteDesk 会为它添加软件规则；UWP 应用同时允许访问本机入口。只对已经到达本机入口的请求生效。",
+        )
+        st = card(l)
+        self.sw_sysinfo = label("", "note", True)
+        self.sw_sysbtn = btn("", self.toggle_system)
+        st.addLayout(row(self.sw_sysinfo, None, self.sw_sysbtn))
+        self.sw_whinfo = label("", "note", True)
+        self.sw_whreset = btn("重置为直连", self.reset_winhttp)
+        self.sw_whbtn = btn("", self.toggle_winhttp)
+        st.addLayout(row(self.sw_whinfo, None, self.sw_whreset, self.sw_whbtn))
+        st.addWidget(
+            label(
+                "「走代理」添加“上游（跟随默认线路）”规则。UWP 应用还会执行 CheckNetIsolation 回环豁免；账户令牌、Windows 更新等服务使用 WinHTTP，不受软件规则控制。",
+                "note",
+                True,
+            )
+        )
+        c = card(l, 1)
+        self.sw_search = line("搜索软件、进程或包族名，例如 Store")
+        self.sw_search.textChanged.connect(self.refresh_software)
+        self.sw_filter = combo(["全部软件", "UWP 应用", "桌面软件", "已走代理"])
+        self.sw_filter.currentTextChanged.connect(self.refresh_software)
+        c.addLayout(
+            row(
+                self.sw_search,
+                self.sw_filter,
+                btn("刷新列表", self.sw_reload),
+                btn("手动选择 EXE", self.sw_browse),
+            )
+        )
+        self.sw_status = label("", "note", True)
+        c.addWidget(self.sw_status)
+        self.sw_table = table(
+            [
+                ("软件", 180),
+                ("类型", 86),
+                ("进程 / 包族", 0),
+                ("状态", 190),
+                ("操作", 285),
+            ]
+        )
+        self.sw_table.verticalHeader().setDefaultSectionSize(52)
+        self.sw_table.setSelectionMode(QAbstractItemView.NoSelection)
+        c.addWidget(self.sw_table, 1)
+
+    def sw_sync(self):
+        try:
+            self.sw_running = sw.running_apps()
+        except Exception:
+            self.sw_running = []
+        try:
+            self.sw_loop = win.loopback_names()
+            self.sw_loop_error = ""
+        except Exception as e:
+            self.sw_loop = set()
+            self.sw_loop_error = str(e)
+
+    def sw_exes(self, app):
+        if app.get("kind") == "uwp":
+            return list(app.get("exes") or [])
+        return [app.get("exe", "")]
+
+    def sw_entry(self, managed, app):
+        kind = app.get("kind")
+        key = (app.get("exe") or app.get("family") or "").casefold()
+        for item in managed:
+            if (
+                item.get("kind") == kind
+                and (item.get("exe") or item.get("family") or "").casefold() == key
+            ):
+                return item
+        return None
+
+    def sw_rule_summary(self, exes):
+        names = {x.casefold() for x in exes if x}
+        found = {}
+        for r in self.c["rules"]:
+            if (
+                r.get("kind") == "软件"
+                and r.get("value", "").casefold() in names
+                and r.get("enabled", True)
+            ):
+                found.setdefault(r["value"].casefold(), r["action"])
+        if not found:
+            return "未设软件规则"
+        if len(found) < len(names):
+            return "部分进程有规则（%s/%s）" % (len(found), len(names))
+        acts = set(found.values())
+        if acts == {"上游"}:
+            return "走默认线路"
+        if acts == {"直连"}:
+            return "规则：直接访问"
+        if acts == {"拒绝"}:
+            return "规则：拒绝"
+        if len(acts) == 1:
+            return "走 " + next(iter(acts))
+        return "已有软件规则"
+
+    def sw_is_proxy(self, exes):
+        state = self.sw_rule_summary(exes)
+        return state == "走默认线路" or (
+            state.startswith("走 ") and state not in ("走 直连", "走 拒绝")
+        )
+
+    def open_software(self):
+        self.sw_sync()
+        self.refresh_software()
+        self.ensure_uwp()
+
+    def sw_reload(self):
+        self.sw_loaded = False
+        self.sw_uwp = []
+        self.sw_error = ""
+        self.sw_sync()
+        self.refresh_software()
+        self.ensure_uwp()
+
+    def ensure_uwp(self):
+        if self.sw_loaded or self.sw_loading or "--self-test" in sys.argv:
+            return
+        self.sw_loading = True
+        self.sw_error = ""
+
+        def work():
+            try:
+                data = sw.uwp_apps()
+            except Exception as e:
+                data = {"error": str(e)}
+            try:
+                self.uwp_ready.emit(data)
+            except RuntimeError:
+                pass
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def got_uwp(self, data):
+        self.sw_loading = False
+        self.sw_loaded = True
+        if isinstance(data, dict):
+            self.sw_uwp = []
+            self.sw_error = str(data.get("error", "读取 UWP 应用失败"))
+        else:
+            self.sw_uwp = data
+            self.sw_error = ""
+        if self.stack.currentIndex() == 6:
+            self.refresh_software()
+
+    def refresh_software(self, *args):
+        if not hasattr(self, "sw_table"):
+            return
+        managed = sw.managed()
+        apps = []
+        seen = set()
+
+        def add(app):
+            key = (
+                app.get("kind"),
+                (app.get("exe") or app.get("family") or "").casefold(),
+            )
+            if key in seen or not key[1]:
+                return
+            seen.add(key)
+            apps.append(app)
+
+        for app in self.sw_running:
+            add(app)
+        for app in self.sw_uwp:
+            add(app)
+        for item in managed:
+            add(item)
+        for r in self.c["rules"]:
+            if r.get("kind") == "软件":
+                add(
+                    {
+                        "kind": "exe",
+                        "exe": r["value"],
+                        "title": Path(r["value"]).stem,
+                        "path": "",
+                    }
+                )
+        order = {"uwp": 0, "exe": 1}
+        apps.sort(
+            key=lambda a: (
+                0 if self.sw_entry(managed, a) else 1,
+                order.get(a.get("kind"), 2),
+                a.get("title", "").casefold(),
+            )
+        )
+        q = self.sw_search.text().strip().casefold()
+        flt = self.sw_filter.currentText()
+        rows = []
+        for app in apps:
+            exes = self.sw_exes(app)
+            summary = self.sw_rule_summary(exes)
+            entry = self.sw_entry(managed, app)
+            uwp = app.get("kind") == "uwp"
+            exempt = uwp and app.get("family", "").casefold() in self.sw_loop
+            status = summary
+            if uwp:
+                status += " · " + ("回环已允许" if exempt else "回环未允许")
+            haystack = " ".join(
+                [
+                    app.get("title", ""),
+                    app.get("exe", ""),
+                    app.get("family", ""),
+                    " ".join(app.get("exes") or []),
+                    "UWP 应用" if uwp else "桌面软件",
+                    status,
+                ]
+            ).casefold()
+            if q and q not in haystack:
+                continue
+            if flt == "UWP 应用" and not uwp:
+                continue
+            if flt == "桌面软件" and uwp:
+                continue
+            if flt == "已走代理" and not self.sw_is_proxy(exes):
+                continue
+            rows.append((app, entry, exempt, status))
+        self.sw_table.setUpdatesEnabled(False)
+        fill(
+            self.sw_table,
+            [
+                [
+                    app.get("title", ""),
+                    "UWP 应用" if app.get("kind") == "uwp" else "桌面软件",
+                    app.get("family", "")
+                    if app.get("kind") == "uwp"
+                    else app.get("exe", ""),
+                    status,
+                    "",
+                ]
+                for app, entry, exempt, status in rows
+            ],
+        )
+        for i, (app, entry, exempt, status) in enumerate(rows):
+            ident = self.sw_table.item(i, 2)
+            if ident is not None:
+                if app.get("kind") == "uwp":
+                    ident.setToolTip(
+                        "包族：" + app.get("family", "") + "\n可执行文件：" + ", ".join(self.sw_exes(app))
+                    )
+                else:
+                    ident.setToolTip(app.get("path") or app.get("exe", ""))
+            actions = QWidget()
+            lay = QHBoxLayout(actions)
+            lay.setContentsMargins(2, 4, 2, 4)
+            lay.setSpacing(5)
+            if entry:
+                b1 = btn("取消走代理", lambda a=app: self.sw_cancel(a))
+            else:
+                b1 = btn("走代理", lambda a=app: self.sw_enable(a), "main")
+            lay.addWidget(b1)
+            if app.get("kind") == "uwp":
+                if exempt:
+                    b2 = btn("撤销回环", lambda a=app: self.sw_loop_toggle(a, True))
+                else:
+                    b2 = btn("允许回环", lambda a=app: self.sw_loop_toggle(a, False))
+                lay.addWidget(b2)
+            lay.addStretch()
+            self.sw_table.setCellWidget(i, 4, actions)
+        self.sw_table.setUpdatesEnabled(True)
+        bits = ["显示 %s / %s 个软件" % (len(rows), len(apps))]
+        if self.sw_loading:
+            bits.insert(0, "正在读取 UWP 应用列表…")
+        if self.sw_error:
+            bits.append("UWP 列表读取失败：" + self.sw_error)
+        if self.sw_loop_error:
+            bits.append("回环状态读取失败：" + self.sw_loop_error)
+        state = win.read()
+        if not win.STATE.exists():
+            bits.append("系统代理未接管：走上游的规则尚不会生效")
+        elif not state["ProxyEnable"] or state["ProxyServer"] != self.url()[7:]:
+            bits.append("系统代理已被外部修改：请核对后再让它走代理")
+        self.sw_status.setText("　·　".join(bits))
+
+    def sw_browse(self):
+        f = QFileDialog.getOpenFileName(self, "选择要走代理的程序", "", "应用程序 (*.exe)")[0]
+        if not f:
+            return
+        self.sw_enable(
+            {
+                "kind": "exe",
+                "exe": Path(f).name,
+                "title": Path(f).stem,
+                "path": f,
+            }
+        )
+
+    def _sw_add_proxy_rules(self, exes):
+        rules = copy.deepcopy(self.c["rules"])
+        added = []
+        for exe in exes:
+            if (
+                rules
+                and rules[0].get("kind") == "软件"
+                and rules[0]["value"].casefold() == exe.casefold()
+                and rules[0].get("enabled", True)
+                and rules[0].get("action") == "上游"
+            ):
+                continue
+            added.append(rt.rule("软件", exe, "上游", True))
+        if added:
+            if not self.commit(rules=added + rules):
+                raise RuntimeError("无法保存软件规则。")
+            self.refresh_rules()
+        return added
+
+    def sw_enable(self, app):
+        title = app.get("title") or app.get("exe") or app.get("family") or "该软件"
+        if not self.router:
+            return self.message("请先启动本机服务。")
+        if not win.STATE.exists():
+            if not self.ask(
+                "要让「" + title + "」走代理，需要先接管 Windows 系统代理。\n\n现在启用系统代理并继续吗？"
+            ):
+                return
+            try:
+                win.enable(self.c["listen"])
+            except Exception as e:
+                return self.message("启用系统代理失败。\n" + str(e))
+            self.tick()
+        exes = self.sw_exes(app)
+        managed = sw.managed()
+        entry = self.sw_entry(managed, app)
+        loop_added = False
+        added_rules = []
+        try:
+            if app.get("kind") == "uwp" and app.get("family", "").casefold() not in self.sw_loop:
+                win.loopback_add(app["family"])
+                loop_added = True
+            added_rules = self._sw_add_proxy_rules(exes)
+            if entry is None:
+                entry = {"kind": app.get("kind"), "title": title, "owned_rules": []}
+                if app.get("kind") == "uwp":
+                    entry["family"] = app["family"]
+                    entry["exes"] = exes
+                else:
+                    entry["exe"] = app["exe"]
+                    entry["path"] = app.get("path", "")
+                managed.append(entry)
+            entry["title"] = title
+            entry["proxy"] = True
+            if app.get("kind") == "uwp":
+                entry["exes"] = exes
+            entry.setdefault("owned_rules", []).extend(added_rules)
+            if loop_added:
+                entry["added_loopback"] = True
+            sw.save_managed(managed)
+        except Exception as e:
+            if added_rules:
+                current = copy.deepcopy(self.c["rules"])
+                for rule in added_rules:
+                    if rule in current:
+                        current.remove(rule)
+                if self.commit(rules=current):
+                    self.refresh_rules()
+            if loop_added:
+                try:
+                    win.loopback_remove(app["family"])
+                except Exception:
+                    pass
+            return self.message("让它走代理失败。\n" + str(e))
+        self.sw_sync()
+        self.refresh_software()
+        self.tick()
+
+    def sw_cancel(self, app):
+        managed = sw.managed()
+        entry = self.sw_entry(managed, app)
+        if not entry:
+            return
+        title = app.get("title") or entry.get("title") or "该软件"
+        text = "取消「" + title + "」走代理？\n\n会移除本程序为它添加的软件规则"
+        if entry.get("added_loopback"):
+            text += "，并撤销回环豁免"
+        if not self.ask(text + "。"):
+            return
+        try:
+            names = win.loopback_names()
+        except Exception as e:
+            return self.message("读取回环状态失败，未取消走代理。\n" + str(e))
+        try:
+            if (
+                entry.get("added_loopback")
+                and entry.get("kind") == "uwp"
+                and entry.get("family", "").casefold() in names
+            ):
+                win.loopback_remove(entry["family"])
+        except Exception as e:
+            return self.message("撤销回环豁免失败，未取消走代理。\n" + str(e))
+        rules = copy.deepcopy(self.c["rules"])
+        changed = False
+        for owned in entry.get("owned_rules", []):
+            if owned in rules:
+                rules.remove(owned)
+                changed = True
+        if changed:
+            if not self.commit(rules=rules):
+                return
+            self.refresh_rules()
+        managed = sw.managed()
+        kept = [
+            m
+            for m in managed
+            if not (
+                m.get("kind") == entry.get("kind")
+                and (m.get("exe") or m.get("family") or "").casefold()
+                == (entry.get("exe") or entry.get("family") or "").casefold()
+            )
+        ]
+        sw.save_managed(kept)
+        self.sw_sync()
+        self.refresh_software()
+        self.tick()
+
+    def sw_loop_toggle(self, app, currently_exempt):
+        if app.get("kind") != "uwp":
+            return
+        family = app["family"]
+        title = app.get("title") or family
+        try:
+            names = win.loopback_names()
+            managed = sw.managed()
+            entry = self.sw_entry(managed, app)
+            if currently_exempt and family.casefold() in names:
+                if not self.ask(
+                    "撤销「"
+                    + title
+                    + "」的回环豁免？\n\n撤销后该 UWP 应用将无法访问 127.0.0.1 等本机服务。"
+                ):
+                    return
+                win.loopback_remove(family)
+                if entry:
+                    entry["added_loopback"] = False
+                    if not entry.get("proxy"):
+                        managed.remove(entry)
+                    sw.save_managed(managed)
+            elif not currently_exempt and family.casefold() not in names:
+                win.loopback_add(family)
+                if entry is None:
+                    managed.append(
+                        {
+                            "kind": "uwp",
+                            "family": family,
+                            "title": title,
+                            "exes": app.get("exes") or [],
+                            "owned_rules": [],
+                            "added_loopback": True,
+                        }
+                    )
+                else:
+                    entry["added_loopback"] = True
+                sw.save_managed(managed)
+        except Exception as e:
+            return self.message("修改 UWP 回环豁免失败。\n" + str(e))
+        self.sw_sync()
+        self.refresh_software()
+        self.tick()
 
     def glossary_page(self):
         l = self.pane(
@@ -1447,14 +2000,145 @@ class Window(QMainWindow):
                 self.message(e)
             self.tick()
 
+    def load_winhttp(self, force=True):
+        now = time.monotonic()
+        if not force and now < self.nextwh:
+            return
+        self.nextwh = now + 4
+        try:
+            self.wh = win.winhttp_read()
+            self.wh_error = ""
+        except Exception as e:
+            self.wh = None
+            self.wh_error = str(e)
+
+    def winhttp_text(self, state=None):
+        state = self.wh if state is None else state
+        if not state or state.get("kind") == "direct":
+            return "未使用代理（直接访问）"
+        return "当前代理 " + state.get("proxy", "")
+
+    def update_winhttp(self):
+        owned = win.WHSTATE.exists()
+        target = "127.0.0.1:" + str(self.c["listen"])
+        if self.wh_error:
+            self.whinfo.setText("WinHTTP  ·  " + self.wh_error)
+            self.whbtn.setText("WinHTTP 不可用")
+            self.whbtn.setEnabled(False)
+            self.whreset.hide()
+            return
+        s = self.wh or {"kind": "direct"}
+        proxy = s.get("proxy", "") if s.get("kind") == "proxy" else ""
+        if owned:
+            try:
+                own_after = win.winhttp_saved()["after"]
+            except Exception:
+                own_after = {"kind": "direct"}
+            if proxy == own_after.get("proxy"):
+                self.whinfo.setText("WinHTTP  ·  已接管，当前代理 " + proxy)
+                self.whbtn.setText("恢复 WinHTTP")
+                self.whbtn.setEnabled(True)
+                self.whbtn.setToolTip("还原接管前的 WinHTTP 设置")
+            else:
+                self.whinfo.setText(
+                    "WinHTTP  ·  外部已变更，当前 " + self.winhttp_text(s)
+                )
+                self.whbtn.setText("解除接管记录")
+                self.whbtn.setEnabled(True)
+                self.whbtn.setToolTip("外部设置已被改动，只清除本程序的接管记录")
+            self.whreset.hide()
+            return
+        if proxy == target:
+            self.whinfo.setText("WinHTTP  ·  已指向本机入口（未纳管）")
+            self.whbtn.setText("纳管 WinHTTP")
+            self.whbtn.setToolTip("把现有设置纳入管理，退出时恢复为直连")
+        else:
+            self.whinfo.setText("WinHTTP  ·  " + self.winhttp_text(s))
+            self.whbtn.setText("接管 WinHTTP")
+            self.whbtn.setToolTip("让 Windows 系统服务也使用本机入口，需要管理员确认")
+        self.whbtn.setEnabled(bool(self.router))
+        self.whreset.setVisible(bool(proxy))
+        self.whreset.setEnabled(bool(proxy))
+        self.whreset.setToolTip("执行 netsh winhttp reset proxy，恢复为直连")
+
+    def toggle_winhttp(self):
+        if win.WHSTATE.exists():
+            try:
+                win.winhttp_restore()
+            except Exception as e:
+                self.message("恢复 WinHTTP 失败。\n" + str(e))
+            self.nextwh = 0
+            self.tick()
+            return
+        if not self.router:
+            return self.message("请先启动本机服务。")
+        self.load_winhttp(True)
+        s = self.wh
+        target = "127.0.0.1:" + str(self.c["listen"])
+        if self.wh_error:
+            return self.message(self.wh_error)
+        if s and s.get("kind") == "proxy" and s.get("proxy") == target:
+            if self.ask(
+                "WinHTTP 当前已指向本机入口，但不是由本程序设置。\n\n"
+                "纳入管理后，退出、恢复系统代理或点击「恢复 WinHTTP」时会执行 netsh winhttp reset proxy，将它恢复为直连。\n\n是否纳管？"
+            ):
+                try:
+                    win.winhttp_adopt(self.c["listen"])
+                except Exception as e:
+                    self.message("纳管 WinHTTP 失败。\n" + str(e))
+        else:
+            prefix = ""
+            if s and s.get("kind") == "proxy":
+                prefix = "当前 WinHTTP 代理是 " + s["proxy"] + "。\n\n"
+            if self.ask(
+                prefix
+                + "让 Windows 系统服务（WinHTTP）也使用本机入口 "
+                + self.url()
+                + "？\n\n这会改动机器级 WinHTTP 代理，需要管理员确认。接管前的设置会被备份，退出或恢复系统代理时还原。\n\nWinHTTP 请求通常由 svchost.exe 等服务进程发起，软件规则按服务进程名匹配，不代表原应用。"
+            ):
+                try:
+                    win.winhttp_enable(self.c["listen"])
+                except Exception as e:
+                    self.message("接管 WinHTTP 失败。\n" + str(e))
+        self.nextwh = 0
+        self.tick()
+
+    def reset_winhttp(self):
+        self.load_winhttp(True)
+        if self.wh_error:
+            return self.message(self.wh_error)
+        s = self.wh or {"kind": "direct"}
+        if s.get("kind") != "proxy":
+            return self.tick()
+        if not self.ask(
+            "将执行 netsh winhttp reset proxy，把 WinHTTP 恢复为直连（不使用代理）。\n\n当前代理："
+            + s["proxy"]
+            + "\n\n是否继续？"
+        ):
+            return
+        try:
+            win.winhttp_reset()
+        except Exception as e:
+            self.message("重置 WinHTTP 失败。\n" + str(e))
+        self.nextwh = 0
+        self.tick()
+
     def release(self):
+        ok = True
         try:
             win.restore()
         except Exception as e:
-            self.message("恢复失败，请检查 Windows 代理设置。\n" + str(e))
-            return False
+            self.message("恢复系统代理失败，请检查 Windows 代理设置。\n" + str(e))
+            ok = False
+        if win.WHSTATE.exists():
+            try:
+                win.winhttp_restore()
+            except Exception as e:
+                self.message("恢复 WinHTTP 失败。\n" + str(e))
+                ok = False
+        self.nextwh = 0
         self.tick()
-        return True
+        return ok
 
     def tick(self):
         on = bool(self.router)
@@ -1480,6 +2164,22 @@ class Window(QMainWindow):
             "Windows  ·  " + status + "      当前手动代理    " + str(addr)[:82]
         )
         self.endpoint.setText(self.url())
+        self.load_winhttp(False)
+        self.update_winhttp()
+        if hasattr(self, "sw_sysinfo"):
+            self.sw_sysinfo.setText(
+                "系统代理  ·  "
+                + status
+                + "      当前手动代理    "
+                + str(addr)[:82]
+            )
+            self.sw_sysbtn.setText(self.system.text())
+            self.sw_sysbtn.setEnabled(self.system.isEnabled())
+            self.sw_whinfo.setText(self.whinfo.text())
+            self.sw_whbtn.setText(self.whbtn.text())
+            self.sw_whbtn.setEnabled(self.whbtn.isEnabled())
+            self.sw_whreset.setVisible(not self.whreset.isHidden())
+            self.sw_whreset.setEnabled(self.whreset.isEnabled())
         current = next(
             (x for x in self.c["profiles"] if x["name"] == self.c["active"]), None
         )
@@ -1931,8 +2631,8 @@ class Window(QMainWindow):
         try:
             data = rt.check(data)
             change = data["listen"] != self.c["listen"]
-            if change and win.STATE.exists():
-                return self.message("请先恢复系统代理，再更换本机入口。")
+            if change and (win.STATE.exists() or win.WHSTATE.exists()):
+                return self.message("请先恢复系统代理和 WinHTTP，再更换本机入口。")
             old = self.router
             tmp = rt.Router(data, self.event_in.emit) if change and old else None
             if not self.commit(**data):
@@ -2035,6 +2735,10 @@ class Window(QMainWindow):
             self.router.stop()
             self.router = None
         win.restore()
+        try:
+            win.winhttp_restore()
+        except Exception:
+            pass
 
     def quit(self):
         self.quitting = True
@@ -2054,6 +2758,39 @@ def main():
             win.HOME = Path(tmp)
             win.CONF = win.HOME / "settings.json"
             win.STATE = win.HOME / "proxy-backup.json"
+            win.WHSTATE = win.HOME / "winhttp-backup.json"
+            sw.APPS = win.HOME / "software.json"
+            assert isinstance(win.loopback_names(), set)
+            assert win.parse_winhttp(
+                "Current WinHTTP proxy settings:\n\n    Direct access (no proxy server).\n"
+            ) == {"kind": "direct"}
+            assert win.parse_winhttp(
+                "Current WinHTTP proxy settings:\n\n"
+                "    Proxy Server(s) :  127.0.0.1:17891\n"
+                "    Bypass List     :  localhost;127.*;[::1];<local>\n"
+            ) == {
+                "kind": "proxy",
+                "proxy": "127.0.0.1:17891",
+                "bypass": "localhost;127.*;[::1];<local>",
+            }
+            assert win.parse_winhttp(
+                "当前的 WinHTTP 代理服务器设置:\n\n"
+                "    代理服务器:  127.0.0.1:17891\n"
+                "    绕过列表     :  localhost;127.*\n"
+            ) == {
+                "kind": "proxy",
+                "proxy": "127.0.0.1:17891",
+                "bypass": "localhost;127.*",
+            }
+            assert win.parse_winhttp(
+                "当前的 WinHTTP 代理服务器设置:\r\n\r\n    直接访问(没有代理服务器)。\r\n"
+            ) == {"kind": "direct"}
+            assert (
+                win._winhttp_proxy_args(
+                    {"kind": "proxy", "proxy": "127.0.0.1:17891", "bypass": "localhost"}
+                )
+                == 'winhttp set proxy proxy-server="127.0.0.1:17891" bypass-list="localhost"'
+            )
             conf = rt.defaults()
             with socket.socket() as sk:
                 sk.bind(("127.0.0.1", 0))
@@ -2064,6 +2801,8 @@ def main():
             for i in range(w.stack.count()):
                 w.page(i)
                 app.processEvents()
+            assert w.whinfo.text() and w.whbtn.text()
+            assert w.sw_table.columnCount() == 5
             for rec, want in [
                 (
                     (
@@ -2105,6 +2844,10 @@ def main():
         return
     try:
         win.restore()
+        try:
+            win.winhttp_restore()
+        except Exception:
+            pass
         existing = win.CONF.exists()
         raw = json.loads(win.CONF.read_text("utf-8-sig")) if existing else rt.defaults()
         if not existing or "profiles" not in raw:
