@@ -16,6 +16,13 @@ if __name__ == "__main__" and (
     )
     sys.exit()
 
+if __name__ == "__main__" and "--recover-proxy" in sys.argv:
+    try:
+        win.recover_stale_proxy()
+    except Exception:
+        pass
+    sys.exit()
+
 from PySide6.QtCore import Qt, QTimer, Signal, QLockFile, QSize
 from PySide6.QtGui import QIcon, QColor, QPixmap, QPainter, QPen, QFont
 from PySide6.QtWidgets import (
@@ -486,6 +493,14 @@ GLOSSARY = [
             (
                 "重启登录服务",
                 "以管理员身份重启 wlidsvc（Microsoft 账户登录助手）与 TokenBroker（令牌代理），让它们重新读取网络和 WinHTTP 设置。不会关闭其他应用；正在登录或使用微软账户的应用可能短暂中断，必要时退出后重新打开。",
+            ),
+            (
+                "登录恢复（自动清理失效代理）",
+                "在 HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run 登记 RouteDeskRecoverProxy，登录 Windows 时用 --recover-proxy 在后台运行，不显示窗口。若接管记录属于已退出的进程，先恢复接管前设置；若接管前或当前的手动系统代理指向没有程序监听的本机回环端口，则关闭手动代理，避免阻止联网认证。接管系统代理或 WinHTTP 时自动启用。",
+            ),
+            (
+                "失效的本机代理",
+                "ProxyEnable 为 1，ProxyServer 指向 127.0.0.1、localhost 或 [::1] 的端口，但该端口没有程序监听。常见于异常重启后代理软件尚未启动。登录恢复会自动关闭这种手动代理，不会删除代理软件自身的配置。",
             ),
             (
                 "管理员确认（UAC）",
@@ -1432,6 +1447,9 @@ class Window(QMainWindow):
                 True,
             )
         )
+        self.startupinfo = label("", "note", True)
+        self.startupbtn = btn("", self.toggle_startup)
+        syscard.addLayout(row(self.startupinfo, None, self.startupbtn))
         netcard = card(bl)
         netcard.addWidget(label("联网状态（NLA / NCSI）", "h2"))
         self.netinfo = label("", "note", True)
@@ -1953,6 +1971,27 @@ class Window(QMainWindow):
         self.tick()
         self.message("账户登录服务已重启。\n\n如果某个应用仍在报错，请完全退出该应用后重新打开。")
 
+    def toggle_startup(self):
+        if win.startup_installed():
+            if not self.ask(
+                "停用登录时的失效代理清理？\n\n停用后，如果重启前没有正常退出 RouteDesk，失效的系统代理可能再次阻止联网认证。"
+            ):
+                return
+            try:
+                win.remove_startup()
+            except Exception as e:
+                return self.message("停用登录恢复失败。\n" + str(e))
+            self.tick()
+            return
+        try:
+            win.install_startup()
+        except Exception as e:
+            return self.message("启用登录恢复失败。\n" + str(e))
+        self.tick()
+        self.message(
+            "已启用登录时自动清理失效代理。\n\n下次登录 Windows 时，RouteDesk 会在后台检查：如果发现系统代理指向已停止的本机端口，会恢复原设置或关闭代理，不会打开主窗口。"
+        )
+
     def _sw_add_proxy_rules(self, exes):
         rules = copy.deepcopy(self.c["rules"])
         added = []
@@ -2401,6 +2440,19 @@ class Window(QMainWindow):
             self.set_whbtn.setEnabled(self.whbtn.isEnabled())
             self.set_whreset.setVisible(not self.whreset.isHidden())
             self.set_whreset.setEnabled(self.whreset.isEnabled())
+            try:
+                login_recovery = win.startup_installed()
+            except Exception:
+                login_recovery = False
+            self.startupinfo.setText(
+                "登录恢复  ·  "
+                + (
+                    "已启用：登录 Windows 时后台清理指向已停止本机端口的系统代理"
+                    if login_recovery
+                    else "未启用：异常重启后失效的本机代理可能阻止联网认证"
+                )
+            )
+            self.startupbtn.setText("停用登录恢复" if login_recovery else "启用登录恢复")
         if (
             hasattr(self, "netinfo")
             and self.stack.currentIndex() == 5
@@ -2988,6 +3040,19 @@ def main():
             win.WHSTATE = win.HOME / "winhttp-backup.json"
             sw.APPS = win.HOME / "software.json"
             assert isinstance(win.loopback_names(), set)
+            assert win.local_proxy_endpoints(
+                "http=127.0.0.1:17891;https=127.0.0.1:17891"
+            ) == [("127.0.0.1", 17891), ("127.0.0.1", 17891)]
+            with socket.socket() as closed:
+                closed.bind(("127.0.0.1", 0))
+                closed_port = closed.getsockname()[1]
+            assert win._dead_local_proxy(
+                {"ProxyEnable": 1, "ProxyServer": "127.0.0.1:%s" % closed_port}
+            )
+            assert not win._dead_local_proxy(
+                {"ProxyEnable": 0, "ProxyServer": "127.0.0.1:%s" % closed_port}
+            )
+            assert "--recover-proxy" in win.startup_command()
             assert win.parse_winhttp(
                 "Current WinHTTP proxy settings:\n\n    Direct access (no proxy server).\n"
             ) == {"kind": "direct"}
@@ -3071,6 +3136,10 @@ def main():
         )
         return
     try:
+        try:
+            win.recover_stale_proxy()
+        except Exception:
+            pass
         win.restore()
         try:
             win.winhttp_restore()

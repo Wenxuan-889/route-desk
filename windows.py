@@ -1,6 +1,6 @@
 """Per-user proxy changes, ownership checks and crash recovery."""
 
-import base64, ctypes as ct, winreg as wr, os, sys, json, subprocess, re, locale
+import base64, ctypes as ct, winreg as wr, os, sys, json, subprocess, re, locale, socket
 from pathlib import Path
 import psutil
 import router as rt
@@ -12,6 +12,12 @@ WHSTATE = HOME / "winhttp-backup.json"
 REG = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings"
 KEYS = ["ProxyServer", "ProxyOverride", "ProxyEnable"]
 WH_BYPASS = "localhost;127.*;[::1];<local>"
+RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+RUN_NAME = "RouteDeskRecoverProxy"
+PROXY_RE = re.compile(
+    r"(?:^|[;\s])(?:https?=)?(?:https?://)?(127\.0\.0\.1|localhost|\[::1\]):(\d+)",
+    re.I,
+)
 
 
 def read():
@@ -44,7 +50,8 @@ def write(values):
         ct.windll.wininet.InternetSetOptionW(None, opt, None, 0)
 
 
-def saved(path=STATE):
+def saved(path=None):
+    path = STATE if path is None else path
     return json.loads(Path(path).read_text("utf8"))
 
 
@@ -85,9 +92,134 @@ def enable(port):
         write(after)
         if read()["ProxyServer"] != after["ProxyServer"]:
             raise RuntimeError("Windows 代理设置未生效")
+        install_startup()
     except Exception:
         restore()
         raise
+
+
+def startup_command():
+    args = [sys.executable]
+    if not getattr(sys, "frozen", False):
+        args.append(str(Path(__file__).with_name("main.py")))
+    args.append("--recover-proxy")
+    return subprocess.list2cmdline(args)
+
+
+def startup_installed():
+    try:
+        with wr.OpenKey(wr.HKEY_CURRENT_USER, RUN_KEY) as key:
+            value = wr.QueryValueEx(key, RUN_NAME)[0]
+        return value == startup_command()
+    except (FileNotFoundError, OSError):
+        return False
+
+
+def install_startup():
+    with wr.OpenKey(wr.HKEY_CURRENT_USER, RUN_KEY, 0, wr.KEY_SET_VALUE) as key:
+        wr.SetValueEx(key, RUN_NAME, 0, wr.REG_SZ, startup_command())
+
+
+def remove_startup():
+    try:
+        with wr.OpenKey(wr.HKEY_CURRENT_USER, RUN_KEY, 0, wr.KEY_SET_VALUE) as key:
+            wr.DeleteValue(key, RUN_NAME)
+    except FileNotFoundError:
+        pass
+
+
+def local_proxy_endpoints(proxy_server):
+    result = []
+    for host, port in PROXY_RE.findall(str(proxy_server or "")):
+        host = host.strip("[]")
+        try:
+            result.append((host, int(port)))
+        except ValueError:
+            pass
+    return result
+
+
+def _proxy_port_open(host, port, timeout=0.25):
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def _dead_local_proxy(state):
+    if not state.get("ProxyEnable"):
+        return False
+    endpoints = local_proxy_endpoints(state.get("ProxyServer"))
+    if not endpoints:
+        return False
+    return not any(_proxy_port_open(host, port) for host, port in endpoints)
+
+
+def _backup_owner_alive(backup):
+    try:
+        proc = psutil.Process(int(backup["pid"]))
+        return abs(proc.create_time() - float(backup["created"])) < 0.01
+    except (psutil.Error, KeyError, ValueError, TypeError, OSError):
+        return False
+
+
+def recover_stale_proxy():
+    """Run at logon (before the UI) to remove a proxy that would block network sign-in.
+
+    A graceful exit already restores the proxy. After a reboot the guard process is
+    gone too, so this lightweight entry point restores or disables a dead loopback
+    proxy. It never asks for elevation and never starts the main window.
+    """
+    changed = []
+    if STATE.exists():
+        try:
+            backup = saved()
+        except Exception:
+            backup = None
+        if backup and _backup_owner_alive(backup):
+            return changed
+        if backup:
+            try:
+                restore()
+            except Exception:
+                pass
+        if STATE.exists():
+            try:
+                STATE.unlink(missing_ok=True)
+            except OSError:
+                pass
+    state = read()
+    if _dead_local_proxy(state):
+        write({"ProxyEnable": 0})
+        changed.append("disabled dead loopback system proxy")
+    # WinHTTP is machine-wide and needs elevation. Try silently; if access is
+    # denied the backup stays and the normal UI can restore it after sign-in.
+    if WHSTATE.exists():
+        try:
+            wh_backup = winhttp_saved()
+            if not _backup_owner_alive(wh_backup):
+                wh_now = winhttp_read()
+                if _winhttp_same(wh_now, wh_backup.get("after", {})):
+                    endpoints = local_proxy_endpoints(wh_now.get("proxy"))
+                    if endpoints and not any(
+                        _proxy_port_open(h, p) for h, p in endpoints
+                    ):
+                        try:
+                            r = subprocess.run(
+                                ["netsh", "winhttp", "reset", "proxy"],
+                                capture_output=True,
+                                creationflags=subprocess.CREATE_NO_WINDOW,
+                                timeout=10,
+                            )
+                            if r.returncode == 0:
+                                WHSTATE.unlink(missing_ok=True)
+                                changed.append("reset dead loopback WinHTTP proxy")
+                        except Exception:
+                            pass
+        except Exception:
+            pass
+    return changed
 
 
 def _spawn_guard(pid, kind="system"):
@@ -298,6 +430,10 @@ def winhttp_enable(port):
             pass
         WHSTATE.unlink(missing_ok=True)
         raise
+    try:
+        install_startup()
+    except OSError:
+        pass
     _spawn_guard(pid, "winhttp")
 
 
@@ -320,6 +456,10 @@ def winhttp_adopt(port):
             adopted=True,
         ),
     )
+    try:
+        install_startup()
+    except OSError:
+        pass
     _spawn_guard(pid, "winhttp")
 
 
