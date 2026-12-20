@@ -416,17 +416,90 @@ def restart_auth_services():
     )
 
 
-def close_store():
-    """Close Store UI helpers so the next launch creates fresh WinHTTP sessions."""
-    count = 0
-    for p in psutil.process_iter(["name"]):
-        if (p.info.get("name") or "").casefold() in (
-            "winstore.app.exe",
-            "storedesktopextension.exe",
-        ):
-            try:
-                p.terminate()
-                count += 1
-            except psutil.Error:
-                pass
-    return count
+def _powershell_json(script, timeout=20):
+    enc = base64.b64encode(
+        (
+            "[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false);"
+            "$ProgressPreference='SilentlyContinue';" + script
+        ).encode("utf-16le")
+    ).decode("ascii")
+    r = subprocess.run(
+        [
+            "powershell.exe",
+            "-NoProfile",
+            "-NonInteractive",
+            "-EncodedCommand",
+            enc,
+        ],
+        capture_output=True,
+        creationflags=subprocess.CREATE_NO_WINDOW,
+        timeout=timeout,
+    )
+    text = r.stdout.decode("utf-8-sig", "replace").strip()
+    if r.returncode:
+        raise RuntimeError(text or "读取 Windows 系统状态失败")
+    return json.loads(text) if text else {}
+
+
+def system_state():
+    """Read NLA connectivity and the authentication service states."""
+    data = _powershell_json(
+        "$net=@(Get-NetConnectionProfile -ErrorAction SilentlyContinue | "
+        "Select-Object Name,InterfaceAlias,"
+        "@{n='IPv4Connectivity';e={$_.IPv4Connectivity.ToString()}},"
+        "@{n='IPv6Connectivity';e={$_.IPv6Connectivity.ToString()}});"
+        "$svc=@(Get-Service -Name 'TokenBroker','wlidsvc' -ErrorAction SilentlyContinue | "
+        "Select-Object Name,@{n='Status';e={$_.Status.ToString()}});"
+        "@{network=$net;services=$svc} | ConvertTo-Json -Depth 5 -Compress"
+    )
+    if not isinstance(data, dict):
+        return {"network": [], "services": []}
+
+    def rows(value):
+        if value is None:
+            return []
+        return value if isinstance(value, list) else [value]
+
+    network = []
+    for item in rows(data.get("network")):
+        if isinstance(item, dict):
+            network.append(
+                {
+                    "Name": item.get("Name", ""),
+                    "InterfaceAlias": item.get("InterfaceAlias", ""),
+                    "IPv4Connectivity": str(item.get("IPv4Connectivity", "")),
+                    "IPv6Connectivity": str(item.get("IPv6Connectivity", "")),
+                }
+            )
+    services = []
+    for item in rows(data.get("services")):
+        if isinstance(item, dict):
+            services.append(
+                {"Name": item.get("Name", ""), "Status": str(item.get("Status", ""))}
+            )
+    return {"network": network, "services": services}
+
+
+def restart_network_adapters():
+    """Restart active default-route physical adapters to trigger a fresh NCSI probe."""
+    script = (
+        "$ErrorActionPreference='Stop';"
+        "try{"
+        "$routes=@(Get-NetRoute -DestinationPrefix '0.0.0.0/0','::/0' -ErrorAction SilentlyContinue | "
+        "Where-Object{$_.NextHop -and @('0.0.0.0','::') -notcontains $_.NextHop});"
+        "$aliases=@($routes | ForEach-Object{$_.InterfaceAlias} | Where-Object{$_} | Select-Object -Unique);"
+        "$up=@(Get-NetAdapter -ErrorAction SilentlyContinue | "
+        "Where-Object{$_.Status -eq 'Up' -and ($aliases -contains $_.Name)});"
+        "$physical=@($up | Where-Object{$_.HardwareInterface});"
+        "$targets=if($physical.Count -gt 0){$physical}else{$up};"
+        "if($targets.Count -eq 0){exit 2};"
+        "foreach($a in $targets){Restart-NetAdapter -Name $a.Name -Confirm:$false -ErrorAction Stop};"
+        "exit 0"
+        "}catch{exit 1}"
+    )
+    enc = base64.b64encode(script.encode("utf-16le")).decode("ascii")
+    _runas_parameters(
+        "-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden "
+        "-EncodedCommand " + enc,
+        r"WindowsPowerShell\v1.0\powershell.exe",
+    )

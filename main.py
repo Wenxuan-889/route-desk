@@ -455,10 +455,6 @@ GLOSSARY = [
                 "执行 CheckNetIsolation LoopbackExempt -a 或 -d，并按程序包族名记录。修改由本程序添加的豁免会记入软件接管记录；退出程序不会撤销 UWP 回环豁免。",
             ),
             (
-                "重启登录服务并关闭商店",
-                "以管理员身份重启 Windows 的 wlidsvc 与 TokenBroker 服务，并结束 WinStore.App.exe 和 StoreDesktopExtension.exe。用于让新的 WinHTTP 代理设置对商店的账户令牌请求生效；之后需重新打开微软商店。",
-            ),
-            (
                 "进程 / 包族",
                 "桌面软件显示进程文件名；UWP 应用显示程序包族名，悬停可查看它包含的可执行文件。",
             ),
@@ -468,7 +464,32 @@ GLOSSARY = [
             ),
             (
                 "软件走代理的限制",
-                "只有已经到达本机入口的请求才能按软件分流。若软件忽略系统代理、使用 UDP/QUIC 或自带代理，需要在其自身设置中指定入口，或通过「选择 EXE 并通过入口启动」启动。WinHTTP 系统服务仍由上方独立的 WinHTTP 接管控制。",
+                "只有已经到达本机入口的请求才能按软件分流。若软件忽略系统代理、使用 UDP/QUIC 或自带代理，需要在其自身设置中指定入口，或通过「选择 EXE 并通过入口启动」启动。WinHTTP 等系统级设置在「接入与设置」中管理。",
+            ),
+        ],
+    ),
+    (
+        "系统接入与修复",
+        [
+            (
+                "系统代理与 WinHTTP",
+                "系统代理是当前用户的 WinINet 设置；WinHTTP 是机器级设置，Windows 服务使用它。两者可分别接管、恢复，WinHTTP 还可重置为直连。",
+            ),
+            (
+                "联网状态（NLA / NCSI）",
+                "Windows 通过网络位置感知和 NCSI 探针判断 Internet 连通性。即使浏览器能打开网页，状态停留在 LocalNetwork 也会让商店、账户登录和更新组件报“无 Internet”。",
+            ),
+            (
+                "刷新联网状态",
+                "以管理员身份重启承载默认路由的活动物理网卡（没有物理网卡时退回活动网卡），触发 NCSI 重新探测。网络会短暂断开；不改变路由、代理或应用设置。",
+            ),
+            (
+                "重启登录服务",
+                "以管理员身份重启 wlidsvc（Microsoft 账户登录助手）与 TokenBroker（令牌代理），让它们重新读取网络和 WinHTTP 设置。不会关闭其他应用；正在登录或使用微软账户的应用可能短暂中断，必要时退出后重新打开。",
+            ),
+            (
+                "管理员确认（UAC）",
+                "修改 WinHTTP、重启网卡或重启服务时，Windows 会显示用户账户控制确认框。取消确认时不会执行操作，也不会删除已有的接管备份。",
             ),
         ],
     ),
@@ -814,6 +835,9 @@ class Window(QMainWindow):
         self.sw_loaded = False
         self.sw_error = ""
         self.sw_loop_error = ""
+        self.sys_state = {"network": [], "services": []}
+        self.sys_state_error = ""
+        self.nextsys = 0.0
         self.setWindowTitle("网络分流管理器  ·  RouteDesk")
         self.setMinimumSize(972, 640)
         area = QApplication.primaryScreen().availableGeometry()
@@ -941,6 +965,8 @@ class Window(QMainWindow):
             self.sim()
         if i == 4:
             self.update_profiles()
+        if i == 5:
+            self.open_system()
         if i == 6:
             self.open_software()
         for j, b in enumerate(self.nav):
@@ -1382,9 +1408,67 @@ class Window(QMainWindow):
     def settings_page(self):
         l = self.pane(
             "接入与设置",
-            "默认只监听本机。启用系统代理前会备份当前用户的 Windows 手动代理，正常退出时恢复。高级接管集中在「软件走代理」。",
+            "管理系统代理、WinHTTP、联网状态与账户登录服务，以及本机入口与配置。系统级操作需要管理员权限时会先请求确认。",
         )
-        c = card(l)
+        sc = QScrollArea()
+        sc.setWidgetResizable(True)
+        sc.setFrameShape(QFrame.NoFrame)
+        body = QWidget()
+        bl = box(margin=0, gap=14)
+        body.setLayout(bl)
+        syscard = card(bl)
+        syscard.addWidget(label("系统代理与 WinHTTP", "h2"))
+        self.set_sysinfo = label("", "note", True)
+        self.set_sysbtn = btn("", self.toggle_system)
+        syscard.addLayout(row(self.set_sysinfo, None, self.set_sysbtn))
+        self.set_whinfo = label("", "note", True)
+        self.set_whreset = btn("重置为直连", self.reset_winhttp)
+        self.set_whbtn = btn("", self.toggle_winhttp)
+        syscard.addLayout(row(self.set_whinfo, None, self.set_whreset, self.set_whbtn))
+        syscard.addWidget(
+            label(
+                "系统代理是当前用户的 WinINet 设置，浏览器等桌面程序使用它；WinHTTP 是机器级设置，Windows 服务（账户令牌、更新等）使用它。两者可分别接管和恢复。",
+                "note",
+                True,
+            )
+        )
+        netcard = card(bl)
+        netcard.addWidget(label("联网状态（NLA / NCSI）", "h2"))
+        self.netinfo = label("", "note", True)
+        netcard.addWidget(self.netinfo)
+        netcard.addLayout(
+            row(
+                btn("重新检查", lambda: self.refresh_system_state(True)),
+                btn("刷新联网状态（重启活动网卡）", self.repair_network, "main"),
+                None,
+            )
+        )
+        netcard.addWidget(
+            label(
+                "Windows 用 NCSI 探针判断是否有 Internet。若状态停留在 LocalNetwork，即使浏览器能上网，商店、账户登录和更新也可能报“无 Internet”。刷新会短暂断开当前物理网卡并重新探测。",
+                "note",
+                True,
+            )
+        )
+        authcard = card(bl)
+        authcard.addWidget(label("账户登录服务（WAM）", "h2"))
+        self.authinfo = label("", "note", True)
+        authcard.addWidget(self.authinfo)
+        authcard.addLayout(
+            row(
+                btn("重启登录服务", self.restart_auth),
+                None,
+                btn("打开「软件走代理」  →", lambda: self.page(6)),
+            )
+        )
+        authcard.addWidget(
+            label(
+                "登录服务（wlidsvc、TokenBroker）可能缓存启动时的网络设置。更改 WinHTTP 或修复联网状态后，如账户登录仍异常，可重启这两个服务；正在登录或使用微软账户的应用可能短暂中断，必要时退出后重新打开该应用。",
+                "note",
+                True,
+            )
+        )
+        c = card(bl)
         c.addWidget(label("本机入口与线路", "h2"))
         self.listen = PortField()
         self.listen.setRange(1, 65535)
@@ -1415,7 +1499,7 @@ class Window(QMainWindow):
                 True,
             )
         )
-        d = card(l)
+        d = card(bl)
         d.addWidget(label("按应用接入", "h2"))
         d.addWidget(
             label(
@@ -1438,15 +1522,13 @@ class Window(QMainWindow):
                 True,
             )
         )
-        e = card(l)
+        e = card(bl)
         e.addWidget(label("配置与恢复", "h2"))
         e.addLayout(
             row(
                 btn("导出配置", self.export),
                 btn("导入配置", self.load),
                 btn("恢复预设", self.reset),
-                None,
-                btn("恢复系统代理", self.release),
             )
         )
         e.addWidget(
@@ -1456,7 +1538,9 @@ class Window(QMainWindow):
                 True,
             )
         )
-        l.addStretch()
+        bl.addStretch()
+        sc.setWidget(body)
+        l.addWidget(sc, 1)
 
     def software_page(self):
         l = self.pane(
@@ -1478,13 +1562,16 @@ class Window(QMainWindow):
                 True,
             )
         )
-        self.sw_fixnote = label(
-            "商店能打开但点「获取」报 0x800704cf：先接管 WinHTTP，再重启登录服务让新代理设置生效。",
-            "note",
-            True,
-        )
         st.addLayout(
-            row(self.sw_fixnote, None, btn("重启登录服务并关闭商店", self.restart_login))
+            row(
+                label(
+                    "联网状态、登录服务、WinHTTP 等系统级问题，请到「接入与设置 → 系统接入与修复」检查。",
+                    "note",
+                    True,
+                ),
+                None,
+                btn("系统接入与修复  →", lambda: self.page(5)),
+            )
         )
         c = card(l, 1)
         self.sw_search = line("搜索软件、进程或包族名，例如 Store")
@@ -1758,25 +1845,113 @@ class Window(QMainWindow):
             }
         )
 
-    def restart_login(self):
+    def open_system(self):
+        self.refresh_system_state(True)
+        self.tick()
+
+    def network_internet(self):
+        return any(
+            p.get("IPv4Connectivity") == "Internet"
+            or p.get("IPv6Connectivity") == "Internet"
+            for p in self.sys_state.get("network", [])
+        )
+
+    def refresh_system_state(self, force=False):
+        if not hasattr(self, "netinfo"):
+            return
+        now = time.monotonic()
+        if not force and now < self.nextsys:
+            return
+        self.nextsys = now + (3 if force else 8)
+        try:
+            self.sys_state = win.system_state()
+            self.sys_state_error = ""
+        except Exception as e:
+            self.sys_state_error = str(e)
+        self.update_system_labels()
+
+    def update_system_labels(self):
+        if not hasattr(self, "netinfo"):
+            return
+        if self.sys_state_error:
+            self.netinfo.setText("读取联网状态失败：" + self.sys_state_error)
+            self.netinfo.setStyleSheet("color:#b05627")
+            self.authinfo.setText("读取登录服务状态失败。")
+            return
+        nets = self.sys_state.get("network", [])
+        if nets:
+            details = "；".join(
+                "%s（%s）：IPv4 %s / IPv6 %s"
+                % (
+                    p.get("InterfaceAlias", "?"),
+                    p.get("Name", "?"),
+                    p.get("IPv4Connectivity", "?"),
+                    p.get("IPv6Connectivity", "?"),
+                )
+                for p in nets
+            )
+        else:
+            details = "没有网络连接配置文件"
+        if self.network_internet():
+            self.netinfo.setText("● 已联网（Internet）    " + details)
+            self.netinfo.setStyleSheet("color:#00796a;font-weight:600")
+        else:
+            self.netinfo.setText("● 未检测到 Internet（网络位置可能停留在本地）    " + details)
+            self.netinfo.setStyleSheet("color:#b05627;font-weight:600")
+        names = {"Running": "运行中", "Stopped": "已停止", "StartPending": "启动中", "StopPending": "停止中"}
+        states = self.sys_state.get("services", [])
+        if states:
+            self.authinfo.setText(
+                "登录服务  ·  "
+                + "    ".join(
+                    "%s：%s" % (s.get("Name", "?"), names.get(s.get("Status", ""), s.get("Status", "?")))
+                    for s in states
+                )
+            )
+        else:
+            self.authinfo.setText("登录服务  ·  未读取到服务状态")
+
+    def repair_network(self):
+        self.refresh_system_state(True)
         if not self.ask(
-            "重启 Windows 登录服务（wlidsvc、TokenBroker）并关闭微软商店？\n\n"
-            "用于让 WinHTTP 代理的新设置对商店登录生效，需要管理员确认。正在进行的商店登录或下载会中断。"
+            "刷新 Windows 联网状态？\n\n将请求管理员权限，重启承载默认路由的活动物理网卡，网络会短暂断开后自动恢复。路由、代理和应用设置不会改变。\n\n当前："
+            + ("Internet" if self.network_internet() else "未检测到 Internet")
+        ):
+            return
+        try:
+            win.restart_network_adapters()
+        except Exception as e:
+            return self.message("刷新联网状态失败。\n" + str(e))
+        for _ in range(15):
+            time.sleep(1)
+            try:
+                self.sys_state = win.system_state()
+                self.sys_state_error = ""
+            except Exception:
+                pass
+            if self.network_internet():
+                break
+        self.nextsys = 0
+        self.update_system_labels()
+        if self.network_internet():
+            self.message("联网状态已恢复为 Internet。\n\n如果刚才有应用报告无网络，请完全退出后重新打开该应用。")
+        else:
+            self.message("网卡已重启，但 Windows 仍未检测到 Internet。\n\n请稍后点「重新检查」，或检查网线、Wi-Fi 和网络适配器状态。")
+        self.tick()
+
+    def restart_auth(self):
+        if not self.ask(
+            "重启 Windows 账户登录服务（wlidsvc、TokenBroker）？\n\n需要管理员确认。正在登录或使用微软账户的应用可能短暂中断，必要时退出后重新打开该应用。"
         ):
             return
         try:
             win.restart_auth_services()
-            closed = win.close_store()
         except Exception as e:
             return self.message("重启登录服务失败。\n" + str(e))
-        self.sw_sync()
-        self.refresh_software()
+        self.nextsys = 0
+        self.refresh_system_state(True)
         self.tick()
-        self.message(
-            "登录服务已重启"
-            + ("，已关闭微软商店" if closed else "")
-            + "。\n\n请从开始菜单重新打开微软商店，再点「获取」或「重试」。"
-        )
+        self.message("账户登录服务已重启。\n\n如果某个应用仍在报错，请完全退出该应用后重新打开。")
 
     def _sw_add_proxy_rules(self, exes):
         rules = copy.deepcopy(self.c["rules"])
@@ -2212,6 +2387,26 @@ class Window(QMainWindow):
             self.sw_whbtn.setEnabled(self.whbtn.isEnabled())
             self.sw_whreset.setVisible(not self.whreset.isHidden())
             self.sw_whreset.setEnabled(self.whreset.isEnabled())
+        if hasattr(self, "set_sysinfo"):
+            self.set_sysinfo.setText(
+                "系统代理  ·  "
+                + status
+                + "      当前手动代理    "
+                + str(addr)[:82]
+            )
+            self.set_sysbtn.setText(self.system.text())
+            self.set_sysbtn.setEnabled(self.system.isEnabled())
+            self.set_whinfo.setText(self.whinfo.text())
+            self.set_whbtn.setText(self.whbtn.text())
+            self.set_whbtn.setEnabled(self.whbtn.isEnabled())
+            self.set_whreset.setVisible(not self.whreset.isHidden())
+            self.set_whreset.setEnabled(self.whreset.isEnabled())
+        if (
+            hasattr(self, "netinfo")
+            and self.stack.currentIndex() == 5
+            and time.monotonic() >= self.nextsys
+        ):
+            self.refresh_system_state(False)
         current = next(
             (x for x in self.c["profiles"] if x["name"] == self.c["active"]), None
         )
@@ -2835,6 +3030,7 @@ def main():
                 app.processEvents()
             assert w.whinfo.text() and w.whbtn.text()
             assert w.sw_table.columnCount() == 5
+            assert w.netinfo.text() and w.authinfo.text()
             for rec, want in [
                 (
                     (

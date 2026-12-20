@@ -42,7 +42,7 @@ RouteDesk 把这些选择保存为规则。应用接入同一个本机 HTTP 代�
 
 ![线路管理](./docs/screenshots/05-profiles.png)
 
-**接入与设置**　修改本机入口端口、按应用接入或通过入口启动程序、导出 / 导入配置与恢复预设。
+**接入与设置**　统一管理系统代理、WinHTTP、Windows 联网状态与账户登录服务，并修改本机入口端口、按应用接入、导出 / 导入配置或恢复预设。
 
 ![接入与设置](./docs/screenshots/06-settings.png)
 
@@ -82,16 +82,21 @@ curl.exe -I --max-time 20 --proxy http://127.0.0.1:17891 https://github.com/
 
 > **入口和上游是两个地址。** 应用连接 RouteDesk 的入口，RouteDesk 再连接代理客户端的上游端口。两者不能相同。SOCKS5 仅用于上游，应用端应选择 HTTP 代理。
 
-## 软件走代理与 WinHTTP
+## 软件走代理与系统接入
 
-「软件走代理」页面把常用的接入操作集中到一处：
+「软件走代理」页面用于选择具体软件：
 
 - **桌面软件**：搜索运行中的进程或手动选择 EXE，点击「走代理」。程序会为它添加置顶的「软件 → 上游」规则，即跟随当前默认线路。若系统代理尚未接管，会先询问是否启用。需要让软件真正进入入口：它必须遵循 Windows 系统代理，或在软件自己的代理设置中填入本机入口，或用「选择 EXE 并通过入口启动」重新打开。
 - **UWP 应用**：列表来自当前用户已安装、且在开始菜单有入口的程序包，例如 Microsoft Store。点击「走代理」会同时执行 `CheckNetIsolation LoopbackExempt -a -n=<包族名>`（需要管理员确认），允许它连接 `127.0.0.1` 的 RouteDesk 入口，再为清单中的可执行文件添加软件规则。也可以用「允许回环 / 撤销回环」单独管理回环豁免；取消走代理时，只移除本程序添加的规则和豁免。
-- **查看 WinHTTP**：页面顶部持续显示 `netsh winhttp show proxy` 的结果。「接管 WinHTTP」会把 Windows 服务使用的机器级代理指向本机入口：当前用户系统代理已经是本机入口时执行 `netsh winhttp import proxy source=ie`，否则执行 `netsh winhttp set proxy`；需要管理员确认并备份原设置。Windows 账户令牌、商店登录和更新服务走 WinHTTP 时，软件规则无法按原应用识别它们。「恢复 WinHTTP」还原接管前的状态，「重置为直连」执行 `netsh winhttp reset proxy`。
-- **重启登录服务并关闭商店**：接管 WinHTTP 后用它重启 `wlidsvc`（Microsoft 账户登录助手）与 `TokenBroker`（令牌代理），并关闭微软商店窗口及其桌面扩展，让新的 WinHTTP 设置对商店账户令牌请求生效。需要管理员确认，正在进行的商店登录或下载会中断；完成后重新打开微软商店。商店仍报 `0x800704cf` 时，先检查是否已经接管 WinHTTP，再用此按钮重启服务。
 
 **范围提醒**　软件规则只决定已经到达本机入口的请求走哪条线路，不能把绕过代理的应用强行导入。WinHTTP 是整台电脑共享的设置，不是按软件分别设置；接管后可能看到 `svchost.exe` 等进程出现在连接记录里。UWP 回环豁免同样按程序包生效，退出 RouteDesk 不会撤销它。详情见 [使用说明](./使用说明.md)。
+
+系统级接入和修复集中在「接入与设置」，不针对某一个应用：
+
+- **系统代理与 WinHTTP**：分别显示当前用户的系统代理和机器级 WinHTTP 状态。系统代理可启用或恢复；WinHTTP 显示 `netsh winhttp show proxy` 的结果，「接管 WinHTTP」在系统代理已经指向本机入口时执行 `netsh winhttp import proxy source=ie`，否则执行 `netsh winhttp set proxy`，需要管理员确认并备份原设置；「恢复 WinHTTP」还原接管前状态，「重置为直连」执行 `netsh winhttp reset proxy`。Windows 服务经 WinHTTP 发出的请求会显示为 `svchost.exe` 等进程，不按原桌面软件匹配规则。
+- **联网状态（NLA / NCSI）**：显示每个网络连接的 IPv4 / IPv6 连通性。Windows 的网络位置若停留在 `LocalNetwork`，即使浏览器和 RouteDesk 正常，商店、账户登录和更新等组件仍可能报无 Internet（常见代码 `0x800704cf`）。「刷新联网状态」会以管理员身份重启承载默认路由的活动物理网卡并等待 NCSI 重新探测，网络会短暂中断。
+- **账户登录服务（WAM）**：显示 `wlidsvc` 与 `TokenBroker` 的运行状态；「重启登录服务」以管理员身份重启两者，让它们重新读取网络与 WinHTTP 设置。它不会关闭其他应用，但正在登录或使用微软账户的应用可能短暂中断。
+- **UWP 回环访问**：在「软件走代理」的 UWP 应用行用「允许回环 / 撤销回环」管理 `CheckNetIsolation` 豁免，不局限于微软商店。
 
 ## 选择线路
 
