@@ -89,6 +89,7 @@ curl.exe -I --max-time 20 --proxy http://127.0.0.1:17891 https://github.com/
 - **桌面软件**：搜索运行中的进程或手动选择 EXE，点击「走代理」。程序会为它添加置顶的「软件 → 上游」规则，即跟随当前默认线路。若系统代理尚未接管，会先询问是否启用。需要让软件真正进入入口：它必须遵循 Windows 系统代理，或在软件自己的代理设置中填入本机入口，或用「选择 EXE 并通过入口启动」重新打开。
 - **UWP 应用**：列表来自当前用户已安装、且在开始菜单有入口的程序包，例如 Microsoft Store。点击「走代理」会同时执行 `CheckNetIsolation LoopbackExempt -a -n=<包族名>`（需要管理员确认），允许它连接 `127.0.0.1` 的 RouteDesk 入口，再为清单中的可执行文件添加软件规则。也可以用「允许回环 / 撤销回环」单独管理回环豁免；取消走代理时，只移除本程序添加的规则和豁免。
 - **查看 WinHTTP**：页面顶部持续显示 `netsh winhttp show proxy` 的结果。「接管 WinHTTP」会把 Windows 服务使用的机器级代理指向本机入口：当前用户系统代理已经是本机入口时执行 `netsh winhttp import proxy source=ie`，否则执行 `netsh winhttp set proxy`；需要管理员确认并备份原设置。Windows 账户令牌、商店登录和更新服务走 WinHTTP 时，软件规则无法按原应用识别它们。「恢复 WinHTTP」还原接管前的状态，「重置为直连」执行 `netsh winhttp reset proxy`。
+- **重启登录服务并关闭商店**：接管 WinHTTP 后用它重启 `wlidsvc`（Microsoft 账户登录助手）与 `TokenBroker`（令牌代理），并关闭微软商店窗口及其桌面扩展，让新的 WinHTTP 设置对商店账户令牌请求生效。需要管理员确认，正在进行的商店登录或下载会中断；完成后重新打开微软商店。商店仍报 `0x800704cf` 时，先检查是否已经接管 WinHTTP，再用此按钮重启服务。
 
 **范围提醒**　软件规则只决定已经到达本机入口的请求走哪条线路，不能把绕过代理的应用强行导入。WinHTTP 是整台电脑共享的设置，不是按软件分别设置；接管后可能看到 `svchost.exe` 等进程出现在连接记录里。UWP 回环豁免同样按程序包生效，退出 RouteDesk 不会撤销它。详情见 [使用说明](./使用说明.md)。
 

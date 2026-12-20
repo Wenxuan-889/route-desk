@@ -455,6 +455,10 @@ GLOSSARY = [
                 "执行 CheckNetIsolation LoopbackExempt -a 或 -d，并按程序包族名记录。修改由本程序添加的豁免会记入软件接管记录；退出程序不会撤销 UWP 回环豁免。",
             ),
             (
+                "重启登录服务并关闭商店",
+                "以管理员身份重启 Windows 的 wlidsvc 与 TokenBroker 服务，并结束 WinStore.App.exe 和 StoreDesktopExtension.exe。用于让新的 WinHTTP 代理设置对商店的账户令牌请求生效；之后需重新打开微软商店。",
+            ),
+            (
                 "进程 / 包族",
                 "桌面软件显示进程文件名；UWP 应用显示程序包族名，悬停可查看它包含的可执行文件。",
             ),
@@ -1474,6 +1478,14 @@ class Window(QMainWindow):
                 True,
             )
         )
+        self.sw_fixnote = label(
+            "商店能打开但点「获取」报 0x800704cf：先接管 WinHTTP，再重启登录服务让新代理设置生效。",
+            "note",
+            True,
+        )
+        st.addLayout(
+            row(self.sw_fixnote, None, btn("重启登录服务并关闭商店", self.restart_login))
+        )
         c = card(l, 1)
         self.sw_search = line("搜索软件、进程或包族名，例如 Store")
         self.sw_search.textChanged.connect(self.refresh_software)
@@ -1744,6 +1756,26 @@ class Window(QMainWindow):
                 "title": Path(f).stem,
                 "path": f,
             }
+        )
+
+    def restart_login(self):
+        if not self.ask(
+            "重启 Windows 登录服务（wlidsvc、TokenBroker）并关闭微软商店？\n\n"
+            "用于让 WinHTTP 代理的新设置对商店登录生效，需要管理员确认。正在进行的商店登录或下载会中断。"
+        ):
+            return
+        try:
+            win.restart_auth_services()
+            closed = win.close_store()
+        except Exception as e:
+            return self.message("重启登录服务失败。\n" + str(e))
+        self.sw_sync()
+        self.refresh_software()
+        self.tick()
+        self.message(
+            "登录服务已重启"
+            + ("，已关闭微软商店" if closed else "")
+            + "。\n\n请从开始菜单重新打开微软商店，再点「获取」或「重试」。"
         )
 
     def _sw_add_proxy_rules(self, exes):

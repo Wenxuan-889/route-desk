@@ -1,6 +1,6 @@
 """Per-user proxy changes, ownership checks and crash recovery."""
 
-import ctypes as ct, winreg as wr, os, sys, json, subprocess, re, locale
+import base64, ctypes as ct, winreg as wr, os, sys, json, subprocess, re, locale
 from pathlib import Path
 import psutil
 import router as rt
@@ -397,3 +397,36 @@ def loopback_remove(family):
     )
     if family.casefold() in loopback_names():
         raise RuntimeError("回环豁免撤销未生效。")
+
+
+def restart_auth_services():
+    """Restart WAM/token hosts so they reload the current WinHTTP proxy."""
+    script = (
+        "$ErrorActionPreference='Stop';"
+        "foreach($n in @('wlidsvc','TokenBroker')){"
+        "try{Restart-Service -Name $n -Force -ErrorAction Stop}"
+        "catch{Write-Output $_.Exception.Message; exit 1}"
+        "}; exit 0"
+    )
+    enc = base64.b64encode(script.encode("utf-16le")).decode("ascii")
+    _runas_parameters(
+        "-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden "
+        "-EncodedCommand " + enc,
+        r"WindowsPowerShell\v1.0\powershell.exe",
+    )
+
+
+def close_store():
+    """Close Store UI helpers so the next launch creates fresh WinHTTP sessions."""
+    count = 0
+    for p in psutil.process_iter(["name"]):
+        if (p.info.get("name") or "").casefold() in (
+            "winstore.app.exe",
+            "storedesktopextension.exe",
+        ):
+            try:
+                p.terminate()
+                count += 1
+            except psutil.Error:
+                pass
+    return count
