@@ -6,6 +6,9 @@ from urllib.parse import urlsplit
 from pathlib import Path
 import psutil
 import routes
+from uuid import uuid4
+from egress import route_descriptor
+from geoip import normalize_ip
 
 MODES = ["智能分流", "科研模式", "开发模式", "全部上游", "全部直连"]
 ACTIONS = ["直连", "上游", "拒绝"]
@@ -191,10 +194,10 @@ def process(peer, listen, upstream_ports=()):
                 and x.raddr == ("127.0.0.1", listen)
                 and x.pid
             ):
-                return psutil.Process(x.pid).name(), x.pid in owners
+                return psutil.Process(x.pid).name(), x.pid in owners, x.pid
     except (OSError, psutil.Error):
         pass
-    return "未识别", False
+    return "未识别", False, None
 
 
 def authority(h, p):
@@ -278,10 +281,13 @@ def parse(head):
     return tun, h, p, method, version, rel, headers
 
 
-def pump(a, b):
+def pump(a, b, on_progress=None):
     a.settimeout(90)
     b.settimeout(90)
     reads = [a, b]
+    sent_ab = 0
+    sent_ba = 0
+    last_progress = time.monotonic()
     while reads:
         ready, _, _ = select.select(reads, [], [], 1800)
         if not ready:
@@ -291,11 +297,20 @@ def pump(a, b):
             chunk = s.recv(65536)
             if chunk:
                 o.sendall(chunk)
+                if s is a:
+                    sent_ab += len(chunk)
+                else:
+                    sent_ba += len(chunk)
+                now = time.monotonic()
+                if on_progress is not None and now - last_progress >= 5.0:
+                    last_progress = now
+                    on_progress(sent_ab, sent_ba)
             else:
                 if s is b:
-                    return
+                    return sent_ab, sent_ba
                 reads.remove(s)
                 o.shutdown(socket.SHUT_WR)
+    return sent_ab, sent_ba
 
 
 class Handler(socketserver.BaseRequestHandler):
@@ -306,47 +321,188 @@ class Handler(socketserver.BaseRequestHandler):
         s.settimeout(12)
         with server.lock:
             server.clients.add(s)
-        sent = False
+        opened = False
         app = "未识别"
+        source_pid = None
         h = ""
         p = 0
-        action = "未选定"
+        tun = False
+        planned_action = "未选定"
         why = ""
         start = time.monotonic()
+        started_ms = int(time.time() * 1000)
+        event_key = uuid4().hex
+        history = server.history
+        route_name = "未选定"
+        route_kind = "unknown"
+        route_fp = ""
+        exit_defaults = {
+            "exit_ip": "",
+            "exit_country_code": "",
+            "exit_region": "",
+            "exit_city": "",
+            "exit_region_label": "未探测",
+            "exit_probed_at": None,
+            "exit_status": "unknown",
+            "exit_provider": "",
+        }
 
-        def report(result):
-            if h:
-                server.events(
+        def report_legacy(result):
+            callback = server.events
+            if callback and h:
+                callback(
                     (
-                        time.strftime("%H:%M:%S"),
+                        time.strftime("%H:%M:%S", time.localtime(started_ms / 1000.0)),
                         app,
                         authority(h, p),
-                        action,
+                        route_name if route_name != "未选定" else planned_action,
                         why,
                         result,
                         round(1000 * (time.monotonic() - start)),
                     )
                 )
 
+        def base_record(outcome):
+            rec = {
+                "started_at": started_ms,
+                "source_process": app,
+                "source_pid": source_pid,
+                "source_ip": self.client_address[0],
+                "source_port": self.client_address[1],
+                "target_host": h,
+                "target_port": p,
+                "matched_rule": why,
+                "route_action": planned_action,
+                "route_name": route_name,
+                "route_kind": route_kind,
+                "route_fingerprint": route_fp,
+                "outcome": outcome,
+                "error_text": "",
+                "close_reason": "",
+                "bytes_up": 0,
+                "bytes_down": 0,
+                "target_ips": [],
+                "geo_country_code": "",
+                "geo_region": "",
+                "geo_city": "",
+                "geo_method": "none",
+                "geo_status": "pending",
+                "geo_region_label": "解析中",
+                "geo_db_version": "",
+            }
+            if route_fp not in ("", "reject"):
+                try:
+                    snapshot = server.exits(route_fp) or {}
+                except Exception:
+                    snapshot = {}
+                for key, default in exit_defaults.items():
+                    rec[key] = snapshot.get(key, default)
+                rec["exit_status"] = rec.get("exit_status") or "unknown"
+                rec["exit_region_label"] = rec.get("exit_region_label") or "未探测"
+            else:
+                rec.update(exit_defaults)
+            return rec
+
+        def record_attempt(error):
+            if not h or history is None:
+                return
+            outcome = "rejected" if planned_action == "拒绝" else "failed"
+            rec = base_record(outcome)
+            rec["ended_at"] = int(time.time() * 1000)
+            rec["connect_ms"] = round(1000 * (time.monotonic() - start))
+            if outcome == "rejected":
+                rec.update(
+                    error_text="",
+                    geo_status="rejected",
+                    geo_region_label="未解析",
+                    geo_method="none",
+                    target_ips=[],
+                    exit_status="none",
+                    exit_region_label="无出口",
+                )
+            else:
+                rec.update(
+                    error_text=error[:512],
+                    geo_status="unresolved",
+                    geo_region_label="未解析",
+                )
+                try:
+                    rec["target_ips"] = [normalize_ip(h)]
+                    rec["geo_method"] = "literal"
+                except ValueError:
+                    rec["geo_method"] = "none"
+            history.attempt(event_key, rec)
+
         try:
             head, body = readhead(s)
             tun, h, p, method, version, rel, headers = parse(head)
             if p == c["listen"] and h in ("127.0.0.1", "localhost", "::1"):
                 raise ValueError("代理循环")
-            app, owner = process(
+            app, owner, source_pid = process(
                 self.client_address, c["listen"], {x.get("port") for x in c["profiles"]}
             )
-            action, why = ("直连", "上游进程保护") if owner else match(c, h, p, app)
-            if action == "拒绝":
-                report("已拒绝")
-                s.sendall(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+            planned_action, why = ("直连", "上游进程保护") if owner else match(c, h, p, app)
+            if planned_action == "拒绝":
+                route_name, route_kind, route_fp = "拒绝", "reject", "reject"
+                record_attempt("")
+                report_legacy("已拒绝")
+                try:
+                    s.sendall(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+                except OSError:
+                    pass
                 return
-            up = routes.selected(c, action)
-            if up:
-                action = up["name"]
+            try:
+                up = routes.selected(c, planned_action)
+            except Exception:
+                route_name = (
+                    "未配置"
+                    if planned_action == "上游"
+                    else (planned_action or "未配置")
+                )
+                route_kind, route_fp = "unknown", ""
+                raise
+            descriptor = route_descriptor(up)
+            route_name = descriptor["name"]
+            route_kind = descriptor["kind"]
+            route_fp = descriptor["fingerprint"]
             with open_route(h, p, up, tun) as dst:
+                rec = base_record("established")
+                rec["connect_ms"] = round(1000 * (time.monotonic() - start))
+                try:
+                    literal = normalize_ip(h)
+                except ValueError:
+                    literal = None
+                if literal is not None:
+                    rec.update(
+                        target_ips=[literal],
+                        geo_method="literal",
+                        geo_status="pending",
+                        geo_region_label="解析中",
+                    )
+                elif route_kind in ("direct", "adapter"):
+                    try:
+                        peer = normalize_ip(dst.getpeername()[0])
+                        rec.update(
+                            target_ips=[peer],
+                            geo_method="observed",
+                            geo_status="pending",
+                            geo_region_label="解析中",
+                        )
+                    except Exception:
+                        rec.update(
+                            geo_method="estimated",
+                            geo_status="pending",
+                            geo_region_label="解析中",
+                        )
+                else:
+                    rec.update(
+                        geo_method="estimated",
+                        geo_status="pending",
+                        geo_region_label="解析中",
+                    )
                 if tun:
                     s.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                    request_bytes = b""
                 else:
                     host = authority(h, p)
                     if p == 80:
@@ -362,15 +518,43 @@ class Handler(socketserver.BaseRequestHandler):
                         "",
                         "",
                     ]
-                    dst.sendall("\r\n".join(request).encode("latin1"))
-                sent = True
-                report("已建立")
-                if body:
-                    dst.sendall(body)
-                pump(s, dst)
+                    request_bytes = "\r\n".join(request).encode("latin1")
+                if history is not None:
+                    history.opened(event_key, rec)
+                opened = True
+                report_legacy("已建立")
+                upload = 0
+                download = 0
+                close_reason = "连接结束"
+
+                def progressed(more_up, down):
+                    if history is not None:
+                        history.progress(event_key, upload + more_up, down)
+
+                try:
+                    if request_bytes:
+                        dst.sendall(request_bytes)
+                        upload += len(request_bytes)
+                    if body:
+                        dst.sendall(body)
+                        upload += len(body)
+                    more_up, download = pump(s, dst, progressed)
+                    upload += more_up
+                except Exception as exc:
+                    close_reason = "传输中断：" + (str(exc)[:200] or exc.__class__.__name__)
+                finally:
+                    if history is not None:
+                        history.finished(
+                            event_key,
+                            bytes_up=upload,
+                            bytes_down=download,
+                            close_reason=close_reason,
+                        )
         except Exception as ex:
-            if not sent:
-                report("超时" if isinstance(ex, TimeoutError) else str(ex)[:512])
+            if not opened and h:
+                error = "超时" if isinstance(ex, TimeoutError) else str(ex)[:512]
+                record_attempt(error)
+                report_legacy(error)
                 try:
                     s.sendall(
                         b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
@@ -386,9 +570,11 @@ class Router(socketserver.ThreadingTCPServer):
     daemon_threads = True
     request_queue_size = 128
 
-    def __init__(self, c, events):
+    def __init__(self, c, events=None, history=None, exits=None):
         self.c = c
         self.events = events
+        self.history = history
+        self.exits = exits or (lambda fingerprint: None)
         self.lock = threading.Lock()
         self.clients = set()
         self.pool = threading.BoundedSemaphore(256)
@@ -411,12 +597,24 @@ class Router(socketserver.ThreadingTCPServer):
         self.shutdown()
         self.server_close()
         with self.lock:
-            for s in self.clients:
-                try:
-                    s.shutdown(socket.SHUT_RDWR)
-                except OSError:
-                    pass
+            clients = list(self.clients)
+        for s in clients:
+            try:
+                s.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
                 s.close()
+            except OSError:
+                pass
+        # Handler threads finalize byte counts after their sockets close.  Give
+        # them a brief chance to enqueue the final events before the store closes.
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            with self.lock:
+                if not self.clients:
+                    break
+            time.sleep(0.02)
 
 
 def probe(h, up):

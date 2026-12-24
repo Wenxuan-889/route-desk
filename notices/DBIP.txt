@@ -1,0 +1,21 @@
+DB-IP Lite IP to City database
+================================
+
+File bundled with RouteDesk: res/dbip-city-lite.mmdb.gz
+Bundled as the official compressed archive; RouteDesk extracts it atomically
+to its local GeoIP cache (under %LOCALAPPDATA%\RouteDesk\geoip-cache) on first
+use, or to a custom cache path when the source tree already contains the raw
+MMDB for development builds.
+Database: DB-IP City Lite, December 2026 (dbip-city-lite-2026-12)
+Source: https://db-ip.com/db/lite.php
+License: Creative Commons Attribution 4.0 International
+         https://creativecommons.org/licenses/by/4.0/
+
+Attribution required by DB-IP.com for the data:
+
+    IP Geolocation by DB-IP (https://db-ip.com)
+
+RouteDesk displays both target region and route-exit region using this offline
+database. No online geolocation API is used; the public-IP echo services used
+for route-exit probing return the caller's IP address and are independent of
+the DB-IP database.

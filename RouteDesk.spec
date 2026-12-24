@@ -5,7 +5,7 @@ a = Analysis(
     ['main.py'],
     pathex=[],
     binaries=[],
-    datas=[],
+    datas=[('res/dbip-city-lite.mmdb.gz', 'res')],
     hiddenimports=[],
     hookspath=[],
     hooksconfig={},
@@ -44,5 +44,3 @@ coll = COLLECT(
     upx_exclude=[],
     name='RouteDesk',
 )
-
-

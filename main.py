@@ -5,8 +5,27 @@ import router as rt
 import software as sw
 import connection_info as info
 import routes
+from history import HistoryStore
+from geoip import GeoLocator, GeoEnricher
+from egress import EgressService
+from backup import (
+    BackupError,
+    BackupService,
+    create_backup,
+    load_settings as load_history_settings,
+    save_settings as save_history_settings,
+    normalize_settings as normalize_history_settings,
+    resolve_backup_dir,
+    restore_backup,
+    verify_backup,
+)
+from stats_ui import StatsPanel
+from analytics import format_bytes
+import theme as th
 from controls import Choice, TextField, PortField, FIELDS
 from PySide6.QtGui import QKeySequence, QShortcut
+
+APP_VERSION = "3.0"
 
 if __name__ == "__main__" and (
     "--guard" in sys.argv or "--guard-winhttp" in sys.argv
@@ -24,7 +43,7 @@ if __name__ == "__main__" and "--recover-proxy" in sys.argv:
     sys.exit()
 
 from PySide6.QtCore import Qt, QTimer, Signal, QLockFile, QSize
-from PySide6.QtGui import QIcon, QColor, QPixmap, QPainter, QPen, QFont
+from PySide6.QtGui import QIcon, QColor, QPixmap, QPainter, QPen, QFont, QLinearGradient
 from PySide6.QtWidgets import (
     QApplication,
     QWidget,
@@ -49,43 +68,7 @@ from PySide6.QtWidgets import (
     QScrollArea,
 )
 
-STYLE = (
-    """
-QWidget{font:14px 'Microsoft YaHei UI';color:#20364a}
-QMainWindow,QWidget#canvas{background:#f2f6fa}
-QFrame#rail{background:#14293a;border:0}
-QLabel#brand{font-size:19px;font-weight:700;color:white}
-QLabel#dim{color:#a3bbc9;font-size:12px}
-QLabel#h1{font-size:25px;font-weight:700}
-QLabel#h2{font-size:16px;font-weight:700}
-QLabel#note{font-size:13px;color:#62758a}
-QLabel#big{font:600 24px 'Segoe UI';color:#15334a}
-QLabel#green{color:#00796a;font-weight:600}
-QLabel#warn{color:#aa5819;font-weight:600}
-QFrame#card{background:white;border:1px solid #dfe7ef;border-radius:13px}
-QPushButton{background:white;border:1px solid #d4dfe8;border-radius:7px;padding:9px 14px;min-height:20px;font-weight:500}
-QPushButton:hover{background:#eaf3f7;border-color:#8aacbe}
-QPushButton:disabled{color:#9eabb7;background:#edf1f6}
-QPushButton#main{background:#007c70;color:white;border:1px solid #007c70;font-weight:600}
-QPushButton#main:hover{background:#00675e}
-QPushButton#metric{min-height:88px;max-height:88px;background:white;border:1px solid #dfe7ef;border-radius:12px;padding:0}
-QPushButton#metric:hover,QPushButton#metric:focus{background:#e8f6f5;border:1px solid #40a295}
-QPushButton#lastFail{background:#fff2f1;border:1px solid #f0cac7;color:#982c3c;text-align:left;font-size:13px;padding:5px 12px}
-QPushButton#lastFail:hover{background:#ffe6e3}
-QPushButton#nav{text-align:left;color:#bfd0dc;border:none;background:transparent;font-size:15px;padding:12px 16px}
-QPushButton#nav:hover{background:#213d50;color:white}
-QPushButton#nav:checked{background:#17615f;color:white;font-weight:600}
-QTableWidget{background:white;border:0;outline:none;selection-background-color:#def3ef;selection-color:#103d39}
-QTableWidget::item{border-bottom:1px solid #eef2f5;padding:2px 6px}
-QHeaderView::section{background:#f4f7fa;color:#52677a;border:none;padding:8px;font-size:13px;font-weight:600}
-QDialog,QMessageBox{background:#f6f9fb}
-QMenu{background:white;padding:5px}
-QMenu::item{padding:8px 20px}
-QMenu::item:selected{background:#dcf1ec}
-QToolTip{background:#10293b;color:white;border:none;padding:6px}
-"""
-    + FIELDS
-)
+STYLE = th.STYLE_BASE + FIELDS
 
 
 def logo():
@@ -93,10 +76,13 @@ def logo():
     p.fill(Qt.transparent)
     a = QPainter(p)
     a.setRenderHint(QPainter.Antialiasing)
-    a.setBrush(QColor("#008e81"))
+    gradient = QLinearGradient(8, 8, 120, 120)
+    gradient.setColorAt(0, QColor("#14A394"))
+    gradient.setColorAt(1, QColor("#0B5F5A"))
+    a.setBrush(gradient)
     a.setPen(Qt.NoPen)
     a.drawRoundedRect(0, 0, 128, 128, 30, 30)
-    a.setPen(QPen(QColor("white"), 10, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+    a.setPen(QPen(QColor("#F0FDFA"), 9, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
     for x, y, u, v in [
         (30, 96, 30, 78),
         (30, 78, 80, 28),
@@ -104,7 +90,7 @@ def logo():
         (30, 78, 98, 78),
     ]:
         a.drawLine(x, y, u, v)
-    a.setBrush(QColor("#a6f8d2"))
+    a.setBrush(QColor("#99F6E4"))
     a.setPen(Qt.NoPen)
     for x, y in [(98, 28), (98, 78)]:
         a.drawEllipse(x - 11, y - 11, 22, 22)
@@ -173,6 +159,7 @@ def table(cols):
     t.verticalHeader().hide()
     t.verticalHeader().setDefaultSectionSize(40)
     t.setShowGrid(False)
+    t.setAlternatingRowColors(True)
     t.setSelectionBehavior(QAbstractItemView.SelectRows)
     t.setSelectionMode(QAbstractItemView.SingleSelection)
     t.setEditTriggers(QAbstractItemView.NoEditTriggers)
@@ -204,13 +191,13 @@ def fill(t, rows):
                 it.setForeground(
                     QColor(
                         {
-                            "跟随默认线路": "#235fba",
-                            "直接访问": "#00816a",
-                            "上游": "#235fba",
-                            "直连": "#00816a",
-                            "拒绝": "#b65325",
-                            "停用": "#8895a5",
-                            "已建立": "#007569",
+                            "跟随默认线路": "#3F6DB8",
+                            "直接访问": "#0F766E",
+                            "上游": "#3F6DB8",
+                            "直连": "#0F766E",
+                            "拒绝": "#B78437",
+                            "停用": "#8999AA",
+                            "已建立": "#0F8F7F",
                         }[v]
                     )
                 )
@@ -828,17 +815,35 @@ class Editor(QDialog):
 
 class Window(QMainWindow):
     event_in = Signal(object)
+    history_changed = Signal()
     tested = Signal(int, str)
     uwp_ready = Signal(object)
 
-    def __init__(self, c):
+    def __init__(self, c, background=True):
         super().__init__()
         self.c = c
+        self.background = bool(background)
         self.router = None
         self.records = []
         self.failures = []
         self.filtered = []
         self.stats = [0, 0, 0, 0]
+        self.history_dirty = True
+        self.clear_notice = False
+        self.log_limit = 500
+        self.log_filters = self._empty_log_filters()
+        self.data_settings_error = ""
+        self._shutdown_done = False
+        self._manual_backup_thread = None
+        self.history_changed.connect(self._on_history_changed)
+        try:
+            data_settings = load_history_settings(win.HOME / "history.json")
+        except Exception as exc:
+            data_settings = normalize_history_settings({})
+            self.data_settings_error = str(exc)
+        self.data_settings = data_settings
+        self.data_settings["log"] = bool(c.get("log", True))
+        self._start_history_services()
         self.quitting = False
         self.wh = None
         self.wh_error = ""
@@ -854,9 +859,9 @@ class Window(QMainWindow):
         self.sys_state_error = ""
         self.nextsys = 0.0
         self.setWindowTitle("网络分流管理器  ·  RouteDesk")
-        self.setMinimumSize(972, 640)
+        self.setMinimumSize(1080, 700)
         area = QApplication.primaryScreen().availableGeometry()
-        self.resize(min(1160, area.width() - 24), min(770, area.height() - 60))
+        self.resize(min(1440, area.width() - 24), min(900, area.height() - 56))
         canvas = QWidget()
         canvas.setObjectName("canvas")
         self.setCentralWidget(canvas)
@@ -864,65 +869,64 @@ class Window(QMainWindow):
         canvas.setLayout(root)
         rail = QFrame()
         rail.setObjectName("rail")
-        rail.setFixedWidth(200)
-        menu = box(margin=15, gap=7)
+        rail.setFixedWidth(216)
+        menu = box(margin=16, gap=4)
         rail.setLayout(menu)
         root.addWidget(rail)
-        menu.addSpacing(11)
+        menu.addSpacing(12)
         mark = label()
         mark.setPixmap(
-            logo().scaled(37, 37, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+            logo().scaled(42, 42, Qt.KeepAspectRatio, Qt.SmoothTransformation)
         )
-        menu.addLayout(row(mark, label("RouteDesk", "brand"), None))
-        menu.addSpacing(24)
+        brand_text = QWidget()
+        brand_layout = box(gap=0)
+        brand_layout.addWidget(label("RouteDesk", "brand"))
+        brand_layout.addWidget(label("NETWORK CONTROL", "brandsub"))
+        brand_text.setLayout(brand_layout)
+        menu.addLayout(row(mark, brand_text, None))
+        menu.addSpacing(18)
         self.stack = QStackedWidget()
         root.addWidget(self.stack, 1)
         self.nav = []
-        for i, t in enumerate(
-            [
-                "网络概览",
-                "分流规则",
-                "连接记录",
-                "线路诊断",
-                "线路管理",
-                "接入与设置",
-                "软件走代理",
-                "术语说明",
-            ]
-        ):
-            b = btn("   " + t, lambda i=i: self.page(i), "nav")
+        self.nav_pages = []
+        for text, page_index, glyph in [
+            ("网络概览", 0, 0xE80F),
+            ("分流规则", 1, 0xE9D9),
+            ("连接记录", 2, 0xE81C),
+            ("流量统计", 8, 0xE9D2),
+            ("线路诊断", 3, 0xE9D2),
+            ("线路管理", 4, 0xE968),
+            ("接入与设置", 5, 0xE713),
+            ("软件走代理", 6, 0xE71D),
+            ("术语说明", 7, 0xE897),
+        ]:
+            b = btn("   " + text, lambda i=page_index: self.page(i), "nav")
             b.setCheckable(True)
-            pix = QPixmap(48, 48)
-            pix.fill(Qt.transparent)
-            a = QPainter(pix)
-            a.setPen(QColor("#c6ebe6"))
-            a.setFont(QFont("Segoe MDL2 Assets", 21))
-            a.drawText(
-                pix.rect(),
-                Qt.AlignCenter,
-                chr(
-                    [
-                        0xE80F,
-                        0xE9D9,
-                        0xE81C,
-                        0xE9D2,
-                        0xE968,
-                        0xE713,
-                        0xE71D,
-                        0xE897,
-                    ][i]
-                ),
-            )
-            a.end()
-            b.setIcon(QIcon(pix))
+            icon = QIcon()
+            for icon_state, icon_color in (
+                (QIcon.Off, th.NAV_MUTED),
+                (QIcon.On, "#7DE8DA"),
+            ):
+                pix = QPixmap(48, 48)
+                pix.fill(Qt.transparent)
+                a = QPainter(pix)
+                a.setPen(QColor(icon_color))
+                a.setFont(QFont("Segoe MDL2 Assets", 20))
+                a.drawText(pix.rect(), Qt.AlignCenter, chr(glyph))
+                a.end()
+                icon.addPixmap(pix, QIcon.Normal, icon_state)
+            b.setIcon(icon)
             b.setIconSize(QSize(20, 20))
             self.nav.append(b)
+            self.nav_pages.append(page_index)
             menu.addWidget(b)
         menu.addStretch()
-        self.railinfo = label("", "dim", True)
+        self.railinfo = label("", "railcard", True)
         menu.addWidget(self.railinfo)
-        menu.addSpacing(6)
-        menu.addWidget(label("本机分流管理器   v2.3", "dim"))
+        menu.addSpacing(8)
+        self.railver = label("v" + APP_VERSION + "   ·   本机控制台", "railver")
+        menu.addWidget(self.railver)
+        menu.addSpacing(4)
         self.overview()
         self.rules_page()
         self.logs_page()
@@ -931,11 +935,13 @@ class Window(QMainWindow):
         self.settings_page()
         self.software_page()
         self.glossary_page()
+        self.stats_panel = StatsPanel(self.history)
+        self.stats_panel.recordsRequested.connect(self.open_history_records)
+        self.stack.addWidget(self.stats_panel)
         self.find_action = QShortcut(QKeySequence.Find, self)
         self.find_action.activated.connect(self.focus_search)
         self.page(0)
         self.refresh_rules()
-        self.event_in.connect(self.record)
         self.tested.connect(self.result)
         self.uwp_ready.connect(self.got_uwp)
         self.tray = QSystemTrayIcon(self.windowIcon(), self)
@@ -963,8 +969,65 @@ class Window(QMainWindow):
         self.timer.timeout.connect(self.tick)
         self.timer.start(1800)
         self.start()
+        self._start_history_workers()
         self.tick()
         self.draw_logs()
+
+    def _empty_log_filters(self):
+        return {
+            "from_ms": None,
+            "to_ms": None,
+            "category": None,
+            "source_process": None,
+            "route_name": None,
+            "target_region": None,
+            "exit_region": None,
+        }
+
+    def _start_history_services(self):
+        self.history = HistoryStore(
+            win.HOME / "history.db", on_change=self.history_changed.emit
+        )
+        self.geo_locator = GeoLocator()
+        self.geo_enricher = GeoEnricher(self.history, self.geo_locator)
+        self.egress_service = EgressService(
+            self.history,
+            locator=self.geo_locator,
+            interval_min=self.data_settings.get("egress_interval_min", 30),
+            on_change=self.history_changed.emit,
+            start=False,
+        )
+        self.egress_service.set_routes(self.c["profiles"])
+        self.egress_service.set_enabled(
+            bool(self.data_settings.get("egress_enabled", True))
+        )
+        self.backup_service = BackupService(
+            self.history,
+            self.data_settings,
+            app_version=APP_VERSION,
+            start=False,
+            on_change=self.history_changed.emit,
+        )
+
+    def _start_history_workers(self):
+        if not self.background:
+            return
+        for attr in ("geo_enricher", "egress_service", "backup_service"):
+            obj = getattr(self, attr, None)
+            if obj is not None:
+                obj.start()
+
+    def _stop_history_workers(self):
+        for attr in ("backup_service", "egress_service", "geo_enricher"):
+            obj = getattr(self, attr, None)
+            if obj is not None:
+                try:
+                    obj.stop()
+                except Exception:
+                    pass
+
+    def _on_history_changed(self):
+        self.history_dirty = True
 
     def focus_search(self):
         if self.stack.currentIndex() not in (1, 2):
@@ -984,8 +1047,10 @@ class Window(QMainWindow):
             self.open_system()
         if i == 6:
             self.open_software()
+        if i == 8 and hasattr(self, "stats_panel"):
+            self.stats_panel.on_show()
         for j, b in enumerate(self.nav):
-            b.setChecked(j == i)
+            b.setChecked(self.nav_pages[j] == i)
         self.stack.setCurrentIndex(i)
 
     def pane(self, title, sub):
@@ -1004,6 +1069,7 @@ class Window(QMainWindow):
         )
         self.overview_layout = l
         g = card(l)
+        g.parentWidget().setProperty("variant", "hero")
         self.options_layout = g
         self.engine = label("", "h2")
         self.switch = btn("", self.toggle)
@@ -1011,7 +1077,7 @@ class Window(QMainWindow):
         g.addLayout(row(self.engine, None, self.switch, self.system))
         self.sysinfo = label("", "note", True)
         g.addWidget(self.sysinfo)
-        self.whinfo = label("", "note", True)
+        self.whinfo = label("", "note")
         self.whbtn = btn("", self.toggle_winhttp)
         self.whreset = btn("重置为直连", self.reset_winhttp)
         g.addLayout(row(self.whinfo, None, self.whreset, self.whbtn))
@@ -1056,12 +1122,14 @@ class Window(QMainWindow):
         counts = box(True, gap=12)
         l.addLayout(counts)
         self.nums = []
-        for t, tint in zip(
-            ["直连成功", "代理 / 网卡成功", "规则拒绝", "连接失败"],
-            ["#00796a", "#275eab", "#8e5d26", "#ae4253"],
+        for t, tint, accent in zip(
+            ["累计直连成功", "累计代理 / 网卡成功", "累计规则拒绝", "累计连接失败"],
+            ["#0F8F7F", "#4B79D1", "#B78437", "#C95766"],
+            ["direct", "routed", "rejected", "failed"],
         ):
             idx = len(self.nums) + 1
             metric = btn("", lambda idx=idx: self.show_records(idx), "metric")
+            metric.setProperty("accent", accent)
             metric.setMinimumWidth(135)
             metric.setAccessibleName(t + "，查看记录")
             metric.setToolTip("查看" + t + "的记录")
@@ -1093,7 +1161,7 @@ class Window(QMainWindow):
         )
         self.recent_layout = c
         self.recent = table(
-            [("时间", 90), ("进程", 145), ("目标", 0), ("线路", 116), ("结果", 145)]
+            [("时间", 90), ("来源", 165), ("目标", 0), ("线路", 116), ("结果", 145)]
         )
         self.recent.setMinimumHeight(38)
         self.empty = label(
@@ -1149,43 +1217,66 @@ class Window(QMainWindow):
     def logs_page(self):
         l = self.pane(
             "连接记录",
-            "双击一行查看完整信息和原始错误。记录仅保存在内存，最近 500 条连接和最近 100 条失败分别保留。",
+            "记录持续保存到本机历史数据库。清空只隐藏当前明细，历史仍可在“全部历史”中查看；双击一行查看完整信息和原始错误。",
         )
         c = card(l, 1)
-        self.logsearch = line("搜索目标、进程、规则或错误")
-        self.logsearch.textChanged.connect(self.draw_logs)
-        self.logging = QCheckBox("记录连接")
+        self.logsearch = line("搜索目标、进程、规则、地区或错误")
+        self.logsearch.textChanged.connect(self._log_search_changed)
+        self.logging = QCheckBox("记录明细")
+        self.logging.setToolTip("关闭后暂停写入新的连接明细和统计，不会清空已有记录。")
         self.logging.setChecked(self.c["log"])
         self.logging.clicked.connect(self.log_change)
         self.result_filter = combo(info.FILTERS)
-        self.result_filter.currentIndexChanged.connect(self.draw_logs)
+        self.result_filter.currentIndexChanged.connect(self._result_filter_changed)
         c.addLayout(
             row(
                 self.result_filter,
                 self.logsearch,
                 self.logging,
-                btn("清空记录", self.clear),
+                btn("清空当前显示", self.clear),
             )
         )
+        self.log_scope = combo(["清空显示之后", "全部历史"])
+        self.log_scope.setAccessibleName("明细显示范围")
+        self.log_scope.setToolTip("清空只推进显示边界；切换到“全部历史”可查看被隐藏的记录。")
+        self.log_scope.currentIndexChanged.connect(self._log_scope_changed)
+        c.addLayout(
+            row(
+                self.log_scope,
+                None,
+                btn("清除筛选", self.clear_log_filters),
+            )
+        )
+        self.log_filter_note = label("", "note", True)
+        self.log_filter_note.hide()
+        c.addWidget(self.log_filter_note)
         self.log_summary = label("", "note", True)
+        self.more_btn = btn("加载更多", self.load_more_logs)
+        self.more_btn.hide()
         c.addLayout(
             row(
                 self.log_summary,
+                None,
+                self.more_btn,
                 btn("查看详情", self.selected_detail),
                 btn("加入规则", self.selected_rule, "main"),
             )
         )
         self.logs = table(
             [
-                ("时间", 88),
-                ("进程", 130),
-                ("目标", 0),
-                ("线路", 110),
-                ("命中规则", 114),
-                ("结果", 147),
-                ("毫秒", 72),
+                ("时间", 76),
+                ("来源", 132),
+                ("目标服务", 134),
+                ("目标地区", 164),
+                ("线路出口地区", 220),
+                ("命中规则", 112),
+                ("结果", 96),
+                ("流量", 126),
+                ("耗时", 56),
             ]
         )
+        self.logs.setStyleSheet("QTableWidget{font-size:13px}")
+        self.logs.setWordWrap(False)
         c.addWidget(self.logs, 1)
         self.logs.cellDoubleClicked.connect(lambda i, j: self.show_detail(self.logs, i))
         self.logs.setContextMenuPolicy(Qt.CustomContextMenu)
@@ -1556,9 +1647,343 @@ class Window(QMainWindow):
                 True,
             )
         )
+        self._history_settings_card(bl)
         bl.addStretch()
         sc.setWidget(body)
         l.addWidget(sc, 1)
+
+    def _history_settings_card(self, parent):
+        ds = self.data_settings
+        h = card(parent)
+        h.addWidget(label("历史数据与备份", "h2"))
+        self.history_dbinfo = label("", "note", True)
+        h.addWidget(self.history_dbinfo)
+        self.backup_enabled = QCheckBox("自动备份")
+        self.backup_enabled.setChecked(bool(ds["backup_enabled"]))
+        self.backup_interval = PortField()
+        self.backup_interval.setRange(15, 10080)
+        self.backup_interval.setValue(int(ds["backup_interval_min"]))
+        self.backup_interval.setFixedWidth(100)
+        self.backup_interval.setAccessibleName("备份间隔分钟")
+        self.backup_first = line("HH:MM")
+        self.backup_first.setText(str(ds["backup_first_time"]))
+        self.backup_first.setFixedWidth(98)
+        self.backup_first.setAccessibleName("首次备份时刻")
+        h.addLayout(
+            row(
+                self.backup_enabled,
+                label("每隔"),
+                self.backup_interval,
+                label("分钟"),
+                None,
+                label("首次时刻"),
+                self.backup_first,
+            )
+        )
+        self.backup_dir = line("备份目录")
+        self.backup_dir.setText(str(resolve_backup_dir(ds, win.HOME)))
+        h.addLayout(
+            row(
+                label("备份目录"),
+                self.backup_dir,
+                btn("选择目录", self.pick_backup_dir),
+                btn("打开目录", self.open_backup_dir),
+            )
+        )
+        self.backup_keep = PortField()
+        self.backup_keep.setRange(0, 100000)
+        self.backup_keep.setValue(int(ds["backup_keep"]))
+        self.backup_keep.setFixedWidth(110)
+        self.backup_keep.setAccessibleName("备份保留份数")
+        h.addLayout(
+            row(
+                label("保留份数"),
+                self.backup_keep,
+                label("0=全部保留"),
+                None,
+                btn("立即备份", self.backup_now),
+                btn("恢复备份", self.restore_from_backup),
+            )
+        )
+        self.egress_enabled = QCheckBox("自动探测线路出口")
+        self.egress_enabled.setChecked(bool(ds["egress_enabled"]))
+        self.egress_interval = PortField()
+        self.egress_interval.setRange(10, 1440)
+        self.egress_interval.setValue(int(ds["egress_interval_min"]))
+        self.egress_interval.setFixedWidth(100)
+        self.egress_interval.setAccessibleName("出口探测间隔分钟")
+        h.addLayout(
+            row(
+                self.egress_enabled,
+                label("每"),
+                self.egress_interval,
+                label("分钟探测"),
+                None,
+                btn("立即探测", self.probe_egress_now),
+            )
+        )
+        h.addWidget(
+            label(
+                "出口探测会经直连和每条已保存线路访问公共HTTPS IP回显服务，取得公网出口IP并用离线地区库定位。结果按线路和最近探测时间显示，不代表每条连接的实时出口；可关闭自动探测。",
+                "note",
+                True,
+            )
+        )
+        h.addWidget(
+            label(
+                "地区数据：IP Geolocation by DB-IP（https://db-ip.com），DB-IP Lite采用CC BY 4.0许可。",
+                "note",
+                True,
+            )
+        )
+        h.addLayout(
+            row(
+                btn("保存历史与备份设置", self.save_history_options, "main"),
+                None,
+            )
+        )
+        self.backup_status = label("", "note", True)
+        h.addWidget(self.backup_status)
+        self.history_settings_msg = label("", "warn", True)
+        h.addWidget(self.history_settings_msg)
+        h.addWidget(
+            label(
+                "自动备份在程序运行或驻留托盘时执行，按设定的首次时刻和间隔循环；电脑睡眠跨过计划点后，如果数据有变化只补做一次。备份是完整快照，默认全部保留；设置正数保留份数时只清理本程序生成且校验通过的旧快照。",
+                "note",
+                True,
+            )
+        )
+
+    def refresh_backup_status(self):
+        if not hasattr(self, "backup_status") or not getattr(self, "history", None):
+            return
+        try:
+            totals = self.history.totals()
+            lo, hi = self.history.time_bounds()
+            size = 0
+            for name in ("history.db", "history.db-wal", "history.db-shm"):
+                file = win.HOME / name
+                if file.exists():
+                    size += file.stat().st_size
+            span = ""
+            if lo and hi:
+                span = " · %s 至 %s" % (
+                    time.strftime("%Y-%m-%d %H:%M", time.localtime(lo / 1000.0)),
+                    time.strftime("%Y-%m-%d %H:%M", time.localtime(hi / 1000.0)),
+                )
+            self.history_dbinfo.setText(
+                "历史库：%s 条连接 · %.1f MB · %s%s"
+                % ("{:,}".format(int(totals.get("total", 0))), size / (1024 * 1024),
+                   win.HOME / "history.db", span)
+            )
+        except Exception as exc:
+            self.history_dbinfo.setText("历史库状态读取失败：" + str(exc))
+        service = getattr(self, "backup_service", None)
+        if service is None:
+            self.backup_status.setText("")
+            return
+        next_text = "未安排"
+        if service.next_at:
+            next_text = time.strftime(
+                "%m-%d %H:%M", time.localtime(service.next_at / 1000.0)
+            )
+        last_text = "尚未在本进程内完成备份"
+        if service.last_result is not None:
+            if service.last_ok:
+                created = service.last_result.get("created_at")
+                stamp = (
+                    time.strftime("%H:%M:%S", time.localtime(int(created) / 1000.0))
+                    if created
+                    else time.strftime("%H:%M:%S")
+                )
+                last_text = "上次备份：%s 成功" % stamp
+            else:
+                last_text = "上次备份失败：" + (service.last_error or "未知原因")
+        text = "自动备份%s · 下次计划 %s · %s" % (
+            "开启" if service.settings.get("backup_enabled") else "关闭",
+            next_text,
+            last_text,
+        )
+        self.backup_status.setText(text)
+        if self.data_settings_error and not self.history_settings_msg.text():
+            self.history_settings_msg.setText(
+                "数据设置读取失败，已使用默认值：" + self.data_settings_error
+            )
+
+    def save_history_options(self):
+        ds = dict(self.data_settings)
+        ds.update(
+            {
+                "backup_enabled": self.backup_enabled.isChecked(),
+                "backup_interval_min": self.backup_interval.value(),
+                "backup_first_time": self.backup_first.text().strip(),
+                "backup_dir": self.backup_dir.text().strip(),
+                "backup_keep": self.backup_keep.value(),
+                "egress_enabled": self.egress_enabled.isChecked(),
+                "egress_interval_min": self.egress_interval.value(),
+            }
+        )
+        try:
+            normalized = normalize_history_settings(ds)
+            save_history_settings(win.HOME / "history.json", normalized)
+        except Exception as exc:
+            self.history_settings_msg.setText(str(exc))
+            return False
+        old = self.data_settings
+        self.data_settings = normalized
+        self.data_settings_error = ""
+        if getattr(self, "backup_service", None) is not None:
+            self.backup_service.reschedule(normalized)
+        if getattr(self, "egress_service", None) is not None:
+            if bool(normalized["egress_enabled"]) != bool(old.get("egress_enabled", True)):
+                self.egress_service.set_enabled(bool(normalized["egress_enabled"]))
+            if normalized["egress_interval_min"] != old.get("egress_interval_min"):
+                self.egress_service.set_interval(normalized["egress_interval_min"])
+        self.backup_dir.setText(str(resolve_backup_dir(normalized, win.HOME)))
+        self.history_settings_msg.setText("已保存历史与备份设置。")
+        if getattr(self, "history", None) is not None:
+            self.history.audit(
+                "settings_changed",
+                backup_enabled=normalized["backup_enabled"],
+                backup_interval_min=normalized["backup_interval_min"],
+                backup_first_time=normalized["backup_first_time"],
+                egress_enabled=normalized["egress_enabled"],
+                egress_interval_min=normalized["egress_interval_min"],
+            )
+        self.refresh_backup_status()
+        return True
+
+    def pick_backup_dir(self):
+        start = self.backup_dir.text().strip() or str(resolve_backup_dir(self.data_settings, win.HOME))
+        folder = QFileDialog.getExistingDirectory(self, "选择备份目录", start)
+        if folder:
+            self.backup_dir.setText(folder)
+
+    def open_backup_dir(self):
+        folder = resolve_backup_dir(
+            dict(self.data_settings, backup_dir=self.backup_dir.text().strip()), win.HOME
+        )
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            os.startfile(str(folder))
+        except Exception as exc:
+            self.message("无法打开备份目录：" + str(exc))
+
+    def backup_now(self):
+        if not self.save_history_options():
+            return
+        self.backup_status.setText("正在生成历史备份…")
+
+        def task():
+            try:
+                self.backup_service.run_now()
+            finally:
+                self.history_changed.emit()
+
+        self._manual_backup_thread = threading.Thread(
+            target=task, name="RouteDesk-ManualBackup", daemon=True
+        )
+        self._manual_backup_thread.start()
+
+    def probe_egress_now(self):
+        if not self.save_history_options():
+            return
+        if getattr(self, "egress_service", None) is not None:
+            self.egress_service.refresh_now()
+            self.history_settings_msg.setText("已安排立即探测线路出口，结果会随线路快照更新。")
+
+    def restore_from_backup(self):
+        folder = resolve_backup_dir(self.data_settings, win.HOME)
+        file, _ = QFileDialog.getOpenFileName(
+            self, "恢复历史备份", str(folder), "RouteDesk历史备份 (*.rdbak)"
+        )
+        if not file:
+            return
+        try:
+            manifest = verify_backup(file)
+        except BackupError as exc:
+            return self.message("无法恢复：" + str(exc))
+        try:
+            when = time.strftime(
+                "%Y-%m-%d %H:%M:%S",
+                time.localtime(int(manifest.get("created_at", 0)) / 1000.0),
+            )
+        except (ValueError, OSError, OverflowError):
+            when = str(manifest.get("created_at", ""))
+        if not self.ask(
+            "恢复历史备份？\n\n备份时间：%s\n连接条数：%s\n\n"
+            "当前历史会先做一份安全快照；恢复会把连接明细、地区数据和清空显示边界带回到该备份时刻，"
+            "备份之后的记录不在恢复结果中。线路规则和系统代理设置不会改变。"
+            % (when, manifest.get("event_count", 0))
+        ):
+            return
+        if not self.save_history_options():
+            return
+        self._restore_history_file(file)
+
+    def _restore_history_file(self, file):
+        was_running = bool(self.router)
+        error = ""
+        message = ""
+        try:
+            if hasattr(self, "stats_panel"):
+                self.stats_panel.prepare_restore()
+            self._stop_history_workers()
+            if self._manual_backup_thread and self._manual_backup_thread.is_alive():
+                self._manual_backup_thread.join(5.0)
+            if getattr(self, "router", None):
+                try:
+                    self.router.stop()
+                except Exception:
+                    pass
+                self.router = None
+            if getattr(self, "history", None):
+                try:
+                    self.history.drain(3.0)
+                except Exception:
+                    pass
+                try:
+                    self.history.close()
+                except Exception:
+                    pass
+            if getattr(self, "geo_locator", None) is not None:
+                try:
+                    self.geo_locator.close()
+                except Exception:
+                    pass
+                self.geo_locator = None
+            backup_dir = resolve_backup_dir(self.data_settings, win.HOME)
+            result = restore_backup(
+                file, win.HOME / "history.db", backup_dir=backup_dir
+            )
+            message = (
+                "历史记录已恢复。\n恢复前的安全快照：%s"
+                % (result.get("safety_backup") or "无")
+            )
+        except Exception as exc:
+            error = str(exc)
+        finally:
+            try:
+                self._start_history_services()
+            except Exception as exc:
+                self.history = None
+                error = (error + "；" if error else "") + "重新打开历史数据库失败：" + str(exc)
+            if getattr(self, "history", None) is not None:
+                self._start_history_workers()
+                if hasattr(self, "stats_panel"):
+                    self.stats_panel.store = self.history
+                self.history_dirty = True
+                if was_running:
+                    self.start()
+                self.log_limit = 500
+                self.refresh_overview_history()
+                self.draw_logs()
+                if hasattr(self, "stats_panel"):
+                    self.stats_panel.resume_after_restore()
+        if error:
+            self.message("恢复失败：" + error)
+        elif message:
+            self.message(message)
 
     def software_page(self):
         l = self.pane(
@@ -1893,7 +2318,7 @@ class Window(QMainWindow):
             return
         if self.sys_state_error:
             self.netinfo.setText("读取联网状态失败：" + self.sys_state_error)
-            self.netinfo.setStyleSheet("color:#b05627")
+            self.netinfo.setStyleSheet("color:#B45309")
             self.authinfo.setText("读取登录服务状态失败。")
             return
         nets = self.sys_state.get("network", [])
@@ -1912,10 +2337,10 @@ class Window(QMainWindow):
             details = "没有网络连接配置文件"
         if self.network_internet():
             self.netinfo.setText("● 已联网（Internet）    " + details)
-            self.netinfo.setStyleSheet("color:#00796a;font-weight:600")
+            self.netinfo.setStyleSheet("color:#0F766E;font-weight:600")
         else:
             self.netinfo.setText("● 未检测到 Internet（网络位置可能停留在本地）    " + details)
-            self.netinfo.setStyleSheet("color:#b05627;font-weight:600")
+            self.netinfo.setStyleSheet("color:#B45309;font-weight:600")
         names = {"Running": "运行中", "Stopped": "已停止", "StartPending": "启动中", "StopPending": "停止中"}
         states = self.sys_state.get("services", [])
         if states:
@@ -2212,7 +2637,9 @@ class Window(QMainWindow):
         if self.router:
             return
         try:
-            self.router = rt.Router(self.c, self.event_in.emit)
+            self.router = rt.Router(
+                self.c, history=self.history, exits=self.history.exit_snapshot
+            )
         except Exception as e:
             self.message("启动失败，请检查端口是否占用。\n" + str(e))
 
@@ -2465,14 +2892,20 @@ class Window(QMainWindow):
         if time.monotonic() > self.nextcheck:
             self.nextcheck = time.monotonic() + 15
             self.health = routes.status(current)
-        color = "#00796a" if self.health in ("端口可达", "网卡在线") else "#b05627"
+        color = "#0F766E" if self.health in ("端口可达", "网卡在线") else "#B45309"
         txt = "●  " + self.health + ("  ·  " + current["kind"] if current else "")
         self.upstatus.setText(txt)
         self.upstatus.setStyleSheet("color:" + color)
         if self.router and self.router.fileno() < 0:
             self.release_dead()
-        if getattr(self, "dirty", False):
+        if self.history_dirty:
+            self.history_dirty = False
+            self.refresh_overview_history()
             self.draw_logs()
+            if hasattr(self, "stats_panel"):
+                self.stats_panel.mark_dirty()
+        if self.stack.currentIndex() == 5 and hasattr(self, "refresh_backup_status"):
+            self.refresh_backup_status()
 
     def release_dead(self):
         self.router = None
@@ -2488,6 +2921,8 @@ class Window(QMainWindow):
         self.c = new
         if self.router:
             self.router.c = new
+        if getattr(self, "egress_service", None) is not None:
+            self.egress_service.set_routes(new["profiles"])
         return True
 
     def explanation(self):
@@ -2612,12 +3047,66 @@ class Window(QMainWindow):
                 self.rules.selectRow(self.indices.index(i))
 
     def show_records(self, index):
+        self.open_history_records(
+            {"category": None if index == 0 else index - 1}
+        )
+
+    def open_history_records(self, filters):
+        wanted = self._empty_log_filters()
+        for key in wanted:
+            if key in (filters or {}):
+                wanted[key] = filters[key]
+        self.log_filters = wanted
+        self.log_limit = 500
+        self.clear_notice = False
+        self.logsearch.blockSignals(True)
         self.logsearch.clear()
-        self.result_filter.setCurrentIndex(index)
+        self.logsearch.blockSignals(False)
+        category = wanted.get("category")
+        self.result_filter.blockSignals(True)
+        self.result_filter.setCurrentIndex(
+            0 if category is None else min(4, max(0, int(category) + 1))
+        )
+        self.result_filter.blockSignals(False)
+        self.log_scope.blockSignals(True)
+        self.log_scope.setCurrentIndex(
+            1 if bool((filters or {}).get("include_hidden")) else 0
+        )
+        self.log_scope.blockSignals(False)
+        self.history_dirty = True
         self.page(2)
         self.logs.scrollToTop()
         if self.logs.rowCount():
             self.logs.selectRow(0)
+
+    def _result_filter_changed(self, index):
+        self.log_filters["category"] = None if index == 0 else index - 1
+        self.log_limit = 500
+        self.draw_logs()
+
+    def _log_search_changed(self, text):
+        self.log_limit = 500
+        self.draw_logs()
+
+    def _log_scope_changed(self, index):
+        self.clear_notice = False
+        self.log_limit = 500
+        self.draw_logs()
+
+    def clear_log_filters(self):
+        self.log_filters = self._empty_log_filters()
+        self.log_limit = 500
+        self.logsearch.blockSignals(True)
+        self.logsearch.clear()
+        self.logsearch.blockSignals(False)
+        self.result_filter.blockSignals(True)
+        self.result_filter.setCurrentIndex(0)
+        self.result_filter.blockSignals(False)
+        self.draw_logs()
+
+    def load_more_logs(self):
+        self.log_limit += 500
+        self.draw_logs()
 
     def selected_detail(self):
         self.show_detail(self.logs, self.logs.currentRow())
@@ -2636,11 +3125,9 @@ class Window(QMainWindow):
         m.exec(self.logs.viewport().mapToGlobal(pos))
 
     def seed_rule(self, r):
-        when, app, target, route, rule, raw, ms = r
-        host, _, port = target.rpartition(":")
-        if not host:
-            host, port = target, ""
-        host = host.strip("[]")
+        app = r.get("source_process") or "未识别"
+        host, port = info.target_host_port(r)
+        route = r.get("route_name") or ""
         try:
             ipaddress.ip_address(host)
             kind = "IP / 网段"
@@ -2709,10 +3196,10 @@ class Window(QMainWindow):
             self.page(1)
             self.rules.selectRow(target)
 
-    def show_detail(self, table, row):
-        if not 0 <= row < table.rowCount():
+    def show_detail(self, table, row_index):
+        if not 0 <= row_index < table.rowCount():
             return self.message("请先选择一条记录。")
-        data = table.item(row, 0).data(Qt.UserRole)
+        data = table.item(row_index, 0).data(Qt.UserRole)
         dlg = QDialog(self)
         dlg.setWindowTitle(info.FILTERS[info.category(data) + 1] + "详情")
         dlg.setMinimumWidth(510)
@@ -2736,26 +3223,38 @@ class Window(QMainWindow):
         if action == 2:
             self.rule_from_event(data)
 
-    def record(self, r):
-        i = info.category(r)
-        self.stats[i] += 1
-        self.nums[i].setText(str(self.stats[i]))
-        if self.c["log"]:
-            self.records.insert(0, r)
-            del self.records[500:]
-            if i == 3:
-                self.failures.insert(0, r)
-                del self.failures[100:]
-                self.update_failure()
-            self.dirty = True
+    @staticmethod
+    def _format_event_time(value):
+        try:
+            return time.strftime("%H:%M:%S", time.localtime(float(value) / 1000.0))
+        except (TypeError, ValueError, OSError):
+            return "—"
+
+    def refresh_overview_history(self):
+        if not getattr(self, "history", None) or not hasattr(self, "nums"):
+            return
+        try:
+            totals = self.history.totals()
+        except Exception:
+            return
+        for i, label_widget in enumerate(self.nums):
+            label_widget.setText(str(totals.get("categories", [0, 0, 0, 0])[i]))
 
     def update_failure(self):
-        if not self.failures:
+        if not getattr(self, "history", None) or not hasattr(self, "last_fail"):
+            return
+        try:
+            rows = self.history.query(
+                {"include_hidden": False, "category": 3}, limit=1
+            )
+        except Exception:
+            rows = []
+        if not rows:
             self.last_fail.hide()
             self.last_fail.setText("")
             self.last_fail.setToolTip("")
             return
-        r = self.failures[0]
+        r = rows[0]
         text = self.last_fail.fontMetrics().elidedText(
             info.summary(r), Qt.ElideMiddle, max(self.stack.width() - 290, 350)
         )
@@ -2781,72 +3280,165 @@ class Window(QMainWindow):
 
     def render_events(self, table, records, compact=False):
         old = table.currentRow()
-        key = (
-            table.item(old, 0).data(Qt.UserRole)
-            if old >= 0 and table.item(old, 0)
-            else None
-        )
+        old_data = table.item(old, 0).data(Qt.UserRole) if old >= 0 and table.item(old, 0) else None
+        key = old_data.get("id") if isinstance(old_data, dict) else None
         vals = []
         for r in records:
-            t, a, h, route, rule, raw, ms = r
-            reason = info.reason(raw)
-            vals.append(
-                (t, a, h, route, reason)
-                if compact
-                else (t, a, h, route, rule, reason, ms)
-            )
+            when = self._format_event_time(r.get("started_at"))
+            if compact:
+                vals.append(
+                    (
+                        when,
+                        info.source_display(r),
+                        info.target_text(r),
+                        r.get("route_name") or "未知线路",
+                        info.reason(r),
+                    )
+                )
+            else:
+                vals.append(
+                    (
+                        when,
+                        info.source_display(r),
+                        info.target_text(r),
+                        info.target_region_text(r),
+                        info.exit_region_text(r),
+                        r.get("matched_rule") or "—",
+                        info.reason(r),
+                        "↑%s  ↓%s"
+                        % (
+                            format_bytes(r.get("bytes_up", 0)),
+                            format_bytes(r.get("bytes_down", 0)),
+                        ),
+                        r.get("connect_ms") if r.get("connect_ms") is not None else "—",
+                    )
+                )
         fill(table, vals)
         table.setCurrentCell(-1, -1)
         keep = -1
+        result_column = 4 if compact else 6
+        colors = {0: "#0F8F7F", 1: "#4B79D1", 2: "#B78437", 3: "#C95766"}
         for i, r in enumerate(records):
             table.item(i, 0).setData(Qt.UserRole, r)
-            if key and tuple(key) == tuple(r):
+            if key is not None and r.get("id") == key:
                 keep = i
-            if info.category(r) == 3:
-                for j in range(table.columnCount()):
-                    item = table.item(i, j)
-                    item.setBackground(QColor("#fff4f3"))
-                    item.setToolTip(info.details(r))
-                table.item(i, 4 if compact else 5).setForeground(QColor("#a12e41"))
+            failed = info.category(r) == 3
+            for j in range(table.columnCount()):
+                item = table.item(i, j)
+                if failed:
+                    item.setBackground(QColor("#FFF5F4"))
+                item.setToolTip(info.details(r))
+            table.item(i, result_column).setForeground(
+                QColor(colors[info.category(r)])
+            )
         if keep >= 0:
             table.selectRow(keep)
 
+    def _filter_description(self, filters):
+        parts = []
+        if filters.get("source_process"):
+            parts.append("来源 " + str(filters["source_process"]))
+        if filters.get("route_name"):
+            parts.append("线路 " + str(filters["route_name"]))
+        if filters.get("target_region"):
+            parts.append("目标地区 " + str(filters["target_region"]))
+        if filters.get("exit_region"):
+            parts.append("线路出口地区 " + str(filters["exit_region"]))
+        if filters.get("category") is not None:
+            parts.append("结果 " + info.FILTERS[int(filters["category"]) + 1])
+        if filters.get("from_ms") is not None and filters.get("to_ms") is not None:
+            try:
+                a = time.strftime(
+                    "%m-%d %H:%M", time.localtime(int(filters["from_ms"]) / 1000.0)
+                )
+                b = time.strftime(
+                    "%m-%d %H:%M", time.localtime(int(filters["to_ms"]) / 1000.0)
+                )
+                parts.append("时间 " + a + "–" + b)
+            except (TypeError, ValueError, OSError):
+                pass
+        if filters.get("q"):
+            parts.append("搜索“" + str(filters["q"]) + "”")
+        return ("筛选：" + " · ".join(parts)) if parts else ""
+
     def draw_logs(self):
-        self.dirty = False
-        index = self.result_filter.currentIndex()
-        self.filtered = info.visible(
-            self.records, self.failures, index, self.logsearch.text()
-        )
-        self.render_events(self.logs, self.filtered)
-        self.render_events(self.recent, self.records[:6], True)
+        if not getattr(self, "history", None) or not hasattr(self, "log_scope"):
+            return
+        filters = dict(self.log_filters)
+        filters["q"] = self.logsearch.text().strip() or None
+        filters["include_hidden"] = self.log_scope.currentIndex() == 1
+        try:
+            rows = self.history.query(filters, limit=self.log_limit)
+            total = self.history.count(filters)
+            recent = self.history.query({"include_hidden": False}, limit=6)
+            all_total = int(self.history.totals().get("total", 0))
+            floor = self.history.get_display_floor()
+        except Exception as exc:
+            self.log_summary.setText("历史记录读取失败：" + str(exc))
+            self.more_btn.hide()
+            return
+        self.filtered = rows
+        self.render_events(self.logs, rows)
+        self.render_events(self.recent, recent, True)
         self.update_failure()
-        total = sum(self.stats) if index == 0 else self.stats[index - 1]
+        index = self.result_filter.currentIndex()
         title = info.FILTERS[index]
-        summary = (
-            f"{title}   ·   本次运行累计 {total} 条，当前显示 {len(self.filtered)} 条"
+        summary = "%s · 筛选结果 %s 条 · 当前显示 %s 条 · 历史累计 %s 条" % (
+            title,
+            "{:,}".format(total),
+            "{:,}".format(len(rows)),
+            "{:,}".format(all_total),
         )
+        summary += " · 范围：" + ("全部历史" if filters["include_hidden"] else "清空显示之后")
         if not self.c["log"]:
-            summary += "。记录已关闭，仅保留计数。"
-        elif not self.filtered and total:
-            summary += "。请检查搜索条件，或记录已清空、过期或未开启。"
+            summary += " · 已暂停记录明细"
+        if self.clear_notice:
+            summary += " · 已清空当前显示，历史仍保留，可切换“全部历史”查看"
         self.log_summary.setText(summary)
-        self.empty.setVisible(not self.records)
-        self.empty.setText(
-            "暂无请求。可先在「线路诊断」测试本机入口，无需改变系统设置。"
-            if self.c["log"]
-            else "已暂停记录。仍统计本次运行的请求数。"
-        )
+        self.more_btn.setVisible(total > len(rows))
+        desc = self._filter_description(filters)
+        self.log_filter_note.setText(desc)
+        self.log_filter_note.setVisible(bool(desc))
+        self.empty.setVisible(not recent)
+        if not recent:
+            if not self.c["log"]:
+                self.empty.setText("已暂停记录明细。已有历史仍保留，重新勾选后新连接会继续写入。")
+            elif floor > 0 and all_total:
+                self.empty.setText("当前显示已清空，历史记录仍保留。打开「连接记录」并切换到“全部历史”即可查看。")
+            else:
+                self.empty.setText("暂无已保存的连接。可先在「线路诊断」测试本机入口，无需改变系统设置。")
+        else:
+            self.empty.setText("")
 
     def clear(self):
-        self.records = []
-        self.failures = []
+        try:
+            self.history.clear_display()
+            self.history.drain(2.0)
+        except Exception as exc:
+            return self.message("清空当前显示失败：" + str(exc))
+        self.clear_notice = True
+        self.log_limit = 500
+        self.log_scope.blockSignals(True)
+        self.log_scope.setCurrentIndex(0)
+        self.log_scope.blockSignals(False)
+        self.history_dirty = True
         self.draw_logs()
 
     def log_change(self, v):
-        if self.commit(log=v):
-            if not v:
-                self.clear()
+        if self.commit(log=bool(v)):
+            self.data_settings["log"] = bool(v)
+            try:
+                save_history_settings(win.HOME / "history.json", self.data_settings)
+            except Exception as exc:
+                self.message("无法保存数据设置：" + str(exc))
+            if getattr(self, "history", None):
+                self.history.audit("recording_resumed" if v else "recording_paused")
+            self.history_dirty = True
             self.draw_logs()
+        else:
+            self.logging.blockSignals(True)
+            self.logging.setChecked(bool(self.c["log"]))
+            self.logging.blockSignals(False)
 
     def sim(self):
         try:
@@ -2913,7 +3505,11 @@ class Window(QMainWindow):
             if change and (win.STATE.exists() or win.WHSTATE.exists()):
                 return self.message("请先恢复系统代理和 WinHTTP，再更换本机入口。")
             old = self.router
-            tmp = rt.Router(data, self.event_in.emit) if change and old else None
+            tmp = (
+                rt.Router(data, history=self.history, exits=self.history.exit_snapshot)
+                if change and old
+                else None
+            )
             if not self.commit(**data):
                 if tmp:
                     tmp.stop()
@@ -2928,9 +3524,19 @@ class Window(QMainWindow):
             self.explanation()
             self.listen.setValue(data["listen"])
             self.update_profiles()
-            self.logging.setChecked(data["log"])
-            if not data["log"]:
-                self.clear()
+            old_log = bool(self.data_settings.get("log", True))
+            self.logging.blockSignals(True)
+            self.logging.setChecked(bool(data["log"]))
+            self.logging.blockSignals(False)
+            if bool(data["log"]) != old_log:
+                self.data_settings["log"] = bool(data["log"])
+                try:
+                    save_history_settings(win.HOME / "history.json", self.data_settings)
+                except Exception:
+                    pass
+                self.history.audit(
+                    "recording_resumed" if data["log"] else "recording_paused"
+                )
             self.refresh_rules()
             self.tick()
             self.message("配置已保存，新连接立即使用。")
@@ -3008,16 +3614,54 @@ class Window(QMainWindow):
             QApplication.quit()
 
     def shutdown(self):
-        self.timer.stop()
-        self.tray.hide()
-        if self.router:
-            self.router.stop()
+        if getattr(self, "_shutdown_done", False):
+            return
+        self._shutdown_done = True
+        try:
+            self.timer.stop()
+        except Exception:
+            pass
+        try:
+            self.tray.hide()
+        except Exception:
+            pass
+        try:
+            if hasattr(self, "stats_panel"):
+                self.stats_panel.close_panel()
+        except Exception:
+            pass
+        self._stop_history_workers()
+        if getattr(self, "router", None):
+            try:
+                self.router.stop()
+            except Exception:
+                pass
             self.router = None
-        win.restore()
+        try:
+            win.restore()
+        except Exception:
+            pass
         try:
             win.winhttp_restore()
         except Exception:
             pass
+        if getattr(self, "geo_locator", None) is not None:
+            try:
+                self.geo_locator.close()
+            except Exception:
+                pass
+            self.geo_locator = None
+        if getattr(self, "history", None) is not None:
+            try:
+                self.history.drain(3.0)
+            except Exception:
+                pass
+            try:
+                self.history.close()
+            except Exception:
+                pass
+            self.history = None
+        self._manual_backup_thread = None
 
     def quit(self):
         self.quitting = True
@@ -3087,38 +3731,125 @@ def main():
             with socket.socket() as sk:
                 sk.bind(("127.0.0.1", 0))
                 conf["listen"] = sk.getsockname()[1]
-            w = Window(conf)
+            w = Window(conf, background=False)
             w.setAttribute(Qt.WA_DontShowOnScreen)
             w.show()
             for i in range(w.stack.count()):
                 w.page(i)
                 app.processEvents()
+            assert w.stack.count() == 9
+            assert w.logs.columnCount() == 9
+            headers = [w.logs.horizontalHeaderItem(i).text() for i in range(9)]
+            for expected in ("目标地区", "线路出口地区", "流量"):
+                assert expected in headers
+            assert hasattr(w, "stats_panel")
+            assert w.geo_locator.available
+            assert w.geo_locator.lookup("8.8.8.8")["country_code"] == "US"
             assert w.whinfo.text() and w.whbtn.text()
             assert w.sw_table.columnCount() == 5
             assert w.netinfo.text() and w.authinfo.text()
+            started = int(time.time() * 1000) - 1000
+            w.history.attempt(
+                "selftest-1",
+                {
+                    "started_at": started,
+                    "source_process": "chrome.exe",
+                    "source_pid": 4321,
+                    "source_ip": "127.0.0.1",
+                    "source_port": 52000,
+                    "target_host": "github.com",
+                    "target_port": 443,
+                    "matched_rule": "#1 github.com",
+                    "route_action": "上游",
+                    "route_name": "Aurora",
+                    "route_kind": "http",
+                    "route_fingerprint": "selftest",
+                    "outcome": "established",
+                    "bytes_up": 120,
+                    "bytes_down": 2048,
+                    "connect_ms": 42,
+                    "target_ips": ["140.82.112.4"],
+                    "geo_status": "ok",
+                    "geo_method": "estimated",
+                    "geo_region_label": "美国·California",
+                    "geo_country_code": "US",
+                    "exit_status": "ok",
+                    "exit_ip": "8.8.8.8",
+                    "exit_region_label": "日本·Tokyo",
+                    "exit_country_code": "JP",
+                    "exit_probed_at": started - 60000,
+                },
+            )
+            w.history.attempt(
+                "selftest-2",
+                {
+                    "started_at": started + 500,
+                    "source_process": "svchost.exe",
+                    "source_pid": 7752,
+                    "source_services": [
+                        {"name": "CryptSvc", "display": "Cryptographic Services"}
+                    ],
+                    "target_host": "49.122.47.237",
+                    "target_port": 80,
+                    "matched_rule": "默认线路",
+                    "route_action": "直连",
+                    "route_name": "直连",
+                    "route_kind": "direct",
+                    "outcome": "failed",
+                    "error_text": "连接超时",
+                    "connect_ms": 12020,
+                },
+            )
+            w.history.drain()
+            w.history_dirty = True
+            w.tick()
+            app.processEvents()
+            assert w.logs.rowCount() == 2
+            assert any("美国" in w.logs.item(row, 3).text() for row in range(w.logs.rowCount()))
+            assert any("日本" in w.logs.item(row, 4).text() for row in range(w.logs.rowCount()))
+            assert any("svchost·CryptSvc" == w.logs.item(row, 1).text() for row in range(w.logs.rowCount()))
+            assert w.history.totals()["total"] == 2
+            w.logsearch.setText("CryptSvc")
+            app.processEvents()
+            assert w.logs.rowCount() == 1
+            w.logsearch.clear()
+            app.processEvents()
+            detail_seen = []
+
+            def close_detail():
+                modal = QApplication.activeModalWidget()
+                detail_seen.append(modal)
+                if modal:
+                    modal.accept()
+
+            QTimer.singleShot(30, close_detail)
+            w.show_detail(w.logs, 0)
+            assert detail_seen and detail_seen[0] is not None
+            w.clear()
+            app.processEvents()
+            assert w.history.count({}) == 0
+            assert w.history.count({"include_hidden": True}) == 2
+            assert w.history.totals()["total"] == 2
+            w.log_scope.setCurrentIndex(1)
+            app.processEvents()
+            assert w.logs.rowCount() == 2
             for rec, want in [
                 (
-                    (
-                        "12:00:00",
-                        "chrome.exe",
-                        "github.com:443",
-                        "直连",
-                        "#1 github.com",
-                        "已建立",
-                        42,
-                    ),
+                    {
+                        "source_process": "chrome.exe",
+                        "target_host": "github.com",
+                        "target_port": 443,
+                        "route_name": "直连",
+                    },
                     ("域名", "github.com", "直连", "chrome.exe", "443"),
                 ),
                 (
-                    (
-                        "12:00:00",
-                        "svchost.exe",
-                        "49.122.47.237:80",
-                        "直连",
-                        "默认线路",
-                        "连接超时",
-                        12020,
-                    ),
+                    {
+                        "source_process": "svchost.exe",
+                        "target_host": "49.122.47.237",
+                        "target_port": 80,
+                        "route_name": "直连",
+                    },
                     ("IP / 网段", "49.122.47.237", "直连", "svchost.exe", "80"),
                 ),
             ]:

@@ -13,6 +13,7 @@ from PySide6.QtWidgets import (
     QAbstractItemView,
     QToolTip,
 )
+import theme as th
 
 FIELDS = """
 QLineEdit,QSpinBox,QComboBox {
@@ -61,6 +62,37 @@ QPushButton:pressed{background:#dceeea}
 QPushButton#main:pressed{background:#055e56}
 """
 
+FIELDS += """
+QLineEdit,QSpinBox,QComboBox {
+    border:1px solid #D6E0EA; border-radius:9px; background:#FFFFFF;
+    padding:0 12px; min-height:38px; max-height:38px;
+    color:#243448; selection-background-color:#0F766E; selection-color:#FFFFFF;
+}
+QLineEdit:hover,QSpinBox:hover,QComboBox:hover {border-color:#86B9B2;background:#FCFEFE}
+QLineEdit:focus,QSpinBox:focus,QComboBox:focus {
+    border:2px solid #0F766E; padding:0 11px; background:#FFFFFF;
+}
+QLineEdit:disabled,QComboBox:disabled,QSpinBox:disabled {
+    background:#F2F6F9; color:#9DACBC; border-color:#E2E9F0;
+}
+QSpinBox,QSpinBox:focus,QComboBox,QComboBox:focus {padding:0 34px 0 11px;}
+QSpinBox::up-button,QSpinBox::down-button {subcontrol-origin:border;width:32px;height:19px;border:0;background:transparent;}
+QSpinBox::up-button{subcontrol-position:top right;}
+QSpinBox::down-button{subcontrol-position:bottom right;}
+QSpinBox::up-arrow,QSpinBox::down-arrow,QComboBox::down-arrow{image:none;width:0;height:0;border:none;}
+QComboBox::drop-down {subcontrol-origin:border;subcontrol-position:center right;background:transparent;width:34px;border:none;}
+QComboBox QLineEdit,QSpinBox QLineEdit {min-height:0;max-height:30px;padding:0;margin:0;border:0;border-radius:0;background:transparent;}
+QComboBox QAbstractItemView {background:#FFFFFF;border:none;outline:0;padding:0;color:#243448;}
+QPushButton:focus{border-color:#6BC5BA}
+QPushButton:pressed{background:#EAF2F7}
+QPushButton#main:pressed{background:#0A554F}
+QTableWidget QScrollBar:vertical,QComboBox QAbstractItemView QScrollBar:vertical {background:transparent;width:10px;margin:2px;}
+QTableWidget QScrollBar::handle:vertical,QComboBox QAbstractItemView QScrollBar::handle:vertical {background:#C5D2DF;min-height:34px;border-radius:4px;}
+QTableWidget QScrollBar::handle:vertical:hover,QComboBox QAbstractItemView QScrollBar::handle:vertical:hover {background:#9FB4C7;}
+QTableWidget QScrollBar::add-line:vertical,QTableWidget QScrollBar::sub-line:vertical{height:0;}
+QTableWidget QScrollBar::add-page:vertical,QTableWidget QScrollBar::sub-page:vertical{background:transparent;}
+"""
+
 
 def pen(color, width=1.65):
     return QPen(QColor(color), width, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
@@ -76,7 +108,7 @@ def chevron(p, x, y, up, color, size=4.5):
 
 def placeholder(edit):
     pal = edit.palette()
-    pal.setColor(QPalette.PlaceholderText, QColor("#758a9a"))
+    pal.setColor(QPalette.PlaceholderText, QColor(th.MUTED_LIGHT))
     edit.setPalette(pal)
 
 
@@ -105,7 +137,7 @@ class TextField(QLineEdit):
         if self.search:
             p = QPainter(self)
             p.setRenderHint(QPainter.Antialiasing)
-            p.setPen(pen("#007f73" if self.hasFocus() else "#708999"))
+            p.setPen(pen(th.ACCENT if self.hasFocus() else "#7D90A5"))
             x, y = 18, self.height() / 2 - 1
             p.drawEllipse(QPointF(x, y), 5.7, 5.7)
             p.drawLine(QPointF(x + 4.3, y + 4.3), QPointF(x + 8, y + 8))
@@ -129,9 +161,9 @@ class MenuRows(QStyledItemDelegate):
         hot = bool(opt.state & (QStyle.State_Selected | QStyle.State_MouseOver))
         if selected or hot:
             p.setPen(Qt.NoPen)
-            p.setBrush(QColor("#daf3ed" if selected else "#eef5f7"))
+            p.setBrush(QColor("#E3F4F1" if selected else "#F3F7FA"))
             p.drawRoundedRect(box, 6, 6)
-        color = "#006f63" if selected else "#203c4d"
+        color = th.ACCENT if selected else th.INK_SOFT
         p.setPen(QColor(color))
         p.setFont(opt.font)
         text = opt.fontMetrics.elidedText(
@@ -215,7 +247,7 @@ class Choice(QComboBox):
         frame = view.window()
         if frame != self.window():
             frame.setStyleSheet(
-                "QFrame {border:1px solid #c4d9dc;background:white;border-radius:8px;padding:3px;} QListView {border:0;padding:0;background:white;outline:0;}"
+                "QFrame {border:1px solid #D6E2EC;background:white;border-radius:9px;padding:4px;} QListView {border:0;padding:0;background:white;outline:0;}"
             )
         view.setMinimumWidth(max(0, self.width() - 8))
         super().showPopup()
@@ -256,11 +288,11 @@ class Choice(QComboBox):
         enabled = self.isEnabled()
         hot = self.underMouse() and enabled
         border = (
-            "#dce5ec"
+            "#E2E9F0"
             if not enabled
-            else ("#008578" if focus else ("#70aaa6" if hot else "#c8d7e1"))
+            else (th.ACCENT if focus else ("#7DB7AF" if hot else th.LINE_STRONG))
         )
-        fill = "#f0f4f7" if not enabled else ("#f5fbfa" if hot or opened else "#ffffff")
+        fill = th.DISABLED_BG if not enabled else ("#F8FBFC" if hot or opened else "#FFFFFF")
         width = 2 if focus else 1
         offset = width / 2
         p.setPen(pen(border, width))
@@ -271,7 +303,7 @@ class Choice(QComboBox):
         if not self.isEditable():
             text = self.caption(self.currentIndex()) or self.placeholderText()
             p.setPen(
-                QColor("#183649" if enabled and self.currentIndex() >= 0 else "#788f9e")
+                QColor(th.INK if enabled and self.currentIndex() >= 0 else th.MUTED_LIGHT)
             )
             p.setFont(self.font())
             text = self.fontMetrics().elidedText(
@@ -287,7 +319,7 @@ class Choice(QComboBox):
             self.width() - 19,
             self.height() / 2,
             opened,
-            "#a3b5c0" if not enabled else ("#00796e" if focus or hot else "#516e80"),
+            "#B5C3D1" if not enabled else (th.ACCENT if focus or hot else th.MUTED),
         )
         p.end()
 
@@ -321,13 +353,13 @@ class PortField(QSpinBox):
                 self.value() < self.maximum() if up else self.value() > self.minimum()
             )
             color = (
-                "#afbfca"
+                "#B5C3D1"
                 if not avail
-                else ("#00796e" if hot or self.hasFocus() else "#516e80")
+                else (th.ACCENT if hot or self.hasFocus() else th.MUTED)
             )
             if hot and avail:
                 p.setPen(Qt.NoPen)
-                p.setBrush(QColor("#e1f2ee"))
+                p.setBrush(QColor(th.ACCENT_SOFT))
                 p.drawRoundedRect(QRectF(rect).adjusted(0, 2, -4, -1), 4, 4)
             chevron(
                 p,

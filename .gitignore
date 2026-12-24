@@ -7,6 +7,10 @@ __pycache__/
 # PyInstaller 构建产物
 build/
 dist/
+build-*/
+dist-*/
+.planning/
+res/dbip-city-lite.mmdb
 
 # 其他
 *.lnk
