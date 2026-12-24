@@ -1,0 +1,28 @@
+{
+    "platform":  "CSDN",
+    "articleId":  "172972509",
+    "title":  "同一台Windows，让不同网站和软件各走各的线路：RouteDesk 3.0网络分流实战",
+    "url":  "https://blog.csdn.net/qq_44009311/article/details/172972509",
+    "editUrl":  "https://editor.csdn.net/md/?articleId=172972509",
+    "tags":  [
+                 "windows",
+                 "网络",
+                 "网络代理",
+                 "分流",
+                 "python"
+             ],
+    "summary":  "RouteDesk 3.0是一款Windows本机网络分流管理器，解决开着加速器时国内网站变慢、加速器自带智能模式不起作用的问题：按域名、进程、IP和端口选择直连、上游代理或VPN网卡，并提供流量统计、地区归属和持久连接记录。",
+    "source":  "route-desk-csdn.md",
+    "screenshots":  "screenshots/",
+    "note":  "截图使用独立的演示配置重新截取，名称、地址和连接记录均为示例数据。",
+    "status":  "更新待审核（GEO优化版）",
+    "submittedAt":  "2026-12-24T06:59:33+08:00",
+    "cover":  "未设置",
+    "publicVerification":  "最终版已提交，CSDN提示“发布成功！正在审核中”；公开页仍暂显示旧版2.3文章，新版待审核通过后生效。",
+    "wordCount":  3276,
+    "previousWordCount":  7334,
+    "revision":  "2026-12-25 GEO优化版：RouteDesk 3.0、5张新版截图、加入一句话答案/问题式标题/FAQ、摘要111字",
+    "lastVerifiedAt":  "2026-12-25T06:37:19+08:00",
+    "firstPublishedAt":  "2026-12-24T06:59:33+08:00",
+    "updatedAt":  "2026-12-25T06:37:19+08:00"
+}
